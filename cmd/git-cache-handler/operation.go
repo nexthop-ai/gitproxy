@@ -34,7 +34,10 @@ type operation struct {
 	lock    *os.File
 }
 
-func (o *operation) run() result {
+// run updates the mirror, or skips that if another request's update covers
+// this one. early is the credential check run before waiting for the lock, if
+// any; an update makes it moot.
+func (o *operation) run(early *probeResult) result {
 	start := time.Now()
 	refsBefore := 0
 	var rc int
@@ -64,22 +67,7 @@ func (o *operation) run() result {
 		o.log.Printf("Cache path '%s' is not a git repository, refusing to serve", o.repo.path)
 		rc = 1
 	} else if stamp, ok := o.updatedSinceArrival(); ok {
-		// Serving the cache is gated on upstream accepting the caller's
-		// credentials, so a skipped update still checks them. Upstream
-		// authenticates the info/refs GET, so the fetch asks for a glob that
-		// matches nothing rather than HEAD, which an empty repo lacks. Under
-		// protocol v2 ls-refs then sends only that prefix and gets no refs
-		// back, where ls-remote would list every ref of a large repository.
-		capped = fmt.Sprintf("credential check exceeded the %ds cap", int(o.cfg.probeTimeout/time.Second))
-		fetched = true
-		out, rc, timedOut = o.upstream(o.cfg.probeTimeout, o.cfg.probeKillAfter, o.withLowSpeed(o.inMirror(
-			"fetch", "--dry-run", "--quiet", "--no-tags", "--no-auto-gc", o.repo.url,
-			"refs/heads/gitproxy-probe-*:refs/gitproxy-probe/*")...)...)
-		if rc == 0 {
-			o.log.Printf("Skipped update of '%s': an update that started %d ms after this request arrived succeeded",
-				o.repo.url, (stamp-o.arrival)/1000000)
-			return resultServe
-		}
+		return o.skip(stamp, early)
 	} else {
 		// A token persisted in the mirror config would shadow the one passed
 		// via env, so none may be left there.
@@ -135,36 +123,72 @@ func (o *operation) run() result {
 		if fetched {
 			o.removePartialPacks("left by the failed fetch")
 		}
-		// Answered with 503: a 401/403 here would read as an auth problem.
-		// Decided by whether the deadline fired, not by rc: a command the OOM
-		// killer took down mid-cap ends with rcKilled too.
-		if timedOut {
-			o.log.Printf("Failed in %d seconds: %s (rc=%d)", secs, capped, rc)
-			return resultUnavailable
-		}
-		// Any other death by signal came from outside, e.g. the OOM killer.
-		if rc > 128 {
-			o.log.Printf("Failed in %d seconds: killed by signal %d (rc=%d)", secs, rc-128, rc)
-			return resultUnavailable
-		}
-		if upstreamUnavailable(out) {
-			o.log.Printf("Failed in %d seconds: upstream stalled or timed out (rc=%d)", secs, rc)
-			return resultUnavailable
-		}
-		if o.auth == "" {
-			writeUnauthorized(o.w)
-			o.log.Printf("Failed in %d seconds, Requesting WWW-Authenticate", secs)
-		} else {
-			writeForbidden(o.w)
-			o.log.Printf("Failed in %d seconds", secs)
-		}
-		return resultDenied
+		return o.fail(secs, rc, timedOut, out, capped)
 	}
 
 	// Ref counts make a silently-frozen mirror greppable: a cache reporting
 	// the same count for weeks while upstream moves is otherwise invisible.
 	o.log.Printf("Succeeded in %d seconds, refs %d -> %d", secs, refsBefore, o.countRefs())
 	return resultServe
+}
+
+// skip serves a request whose update another one already covered, provided
+// upstream accepts the caller's credentials. The check touches neither the
+// mirror nor the stamp, so the lock is let go first: the requests queued
+// behind this one need not wait for it.
+func (o *operation) skip(stamp int64, early *probeResult) result {
+	o.lock.Close()
+	var p probeResult
+	how := ""
+	if early != nil {
+		p = *early
+		how = " (credentials checked before waiting for the lock)"
+	} else {
+		p = o.probe()
+	}
+	o.logProbe(p)
+	if p.rc == 0 {
+		o.log.Printf("Skipped update of '%s': an update that started %d ms after this request arrived succeeded%s",
+			o.repo.url, (stamp-o.arrival)/1000000, how)
+		return resultServe
+	}
+	return o.probeFailed(p)
+}
+
+// failureCause says why an upstream command that ended with rc is to be
+// answered with a 503, or returns "" if upstream refused the credentials.
+func failureCause(rc int, timedOut bool, out, capped string) string {
+	// Answered with 503: a 401/403 here would read as an auth problem.
+	// Decided by whether the deadline fired, not by rc: a command the OOM
+	// killer took down mid-cap ends with rcKilled too.
+	if timedOut {
+		return capped
+	}
+	// Any other death by signal came from outside, e.g. the OOM killer.
+	if rc > 128 {
+		return fmt.Sprintf("killed by signal %d", rc-128)
+	}
+	if upstreamUnavailable(out) {
+		return "upstream stalled or timed out"
+	}
+	return ""
+}
+
+// fail logs a failed upstream command and, if upstream refused the
+// credentials, writes the 401 or 403.
+func (o *operation) fail(secs int64, rc int, timedOut bool, out, capped string) result {
+	if cause := failureCause(rc, timedOut, out, capped); cause != "" {
+		o.log.Printf("Failed in %d seconds: %s (rc=%d)", secs, cause, rc)
+		return resultUnavailable
+	}
+	if o.auth == "" {
+		writeUnauthorized(o.w)
+		o.log.Printf("Failed in %d seconds, Requesting WWW-Authenticate", secs)
+	} else {
+		writeForbidden(o.w)
+		o.log.Printf("Failed in %d seconds", secs)
+	}
+	return resultDenied
 }
 
 var unavailableRE = regexp.MustCompile(
@@ -312,17 +336,7 @@ func (o *operation) gitRepo(stdout, stderr io.Writer, args ...string) error {
 // and returned for classifying a failure, with its exit status as a shell
 // reports it and whether the cap fired.
 func (o *operation) upstream(limit, killAfter time.Duration, args ...string) (string, int, bool) {
-	cmd := exec.Command("git", args...)
-	if o.auth != "" {
-		// Passes the caller's Authorization to GitHub without persisting it.
-		// Env is readable only by this uid, unlike argv (via /proc) or the
-		// repo config (on disk). For these commands this replaces the
-		// pack-limit GIT_CONFIG_* entries.
-		cmd.Env = append(os.Environ(),
-			"GIT_CONFIG_COUNT=1",
-			"GIT_CONFIG_KEY_0=http.extraHeader",
-			"GIT_CONFIG_VALUE_0=Authorization: "+o.auth)
-	}
+	cmd := o.upstreamCmd(args...)
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	cmd.ExtraFiles = o.inheritLock()
@@ -336,6 +350,21 @@ func (o *operation) upstream(limit, killAfter time.Duration, args ...string) (st
 		o.log.Lines(out)
 	}
 	return out, rc, timedOut
+}
+
+func (o *operation) upstreamCmd(args ...string) *exec.Cmd {
+	cmd := exec.Command("git", args...)
+	if o.auth != "" {
+		// Passes the caller's Authorization to GitHub without persisting it.
+		// Env is readable only by this uid, unlike argv (via /proc) or the
+		// repo config (on disk). For these commands this replaces the
+		// pack-limit GIT_CONFIG_* entries.
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_COUNT=1",
+			"GIT_CONFIG_KEY_0=http.extraHeader",
+			"GIT_CONFIG_VALUE_0=Authorization: "+o.auth)
+	}
+	return cmd
 }
 
 // inheritLock hands the lock to git, so a git process that outlives this one

@@ -275,6 +275,29 @@ func TestLockWithTimeout(t *testing.T) {
 	if ok, err := lockWithTimeout(h, 5*time.Second); !ok || err != nil {
 		t.Fatalf("released during wait: %v %v", ok, err)
 	}
+
+	// tryLock does not wait.
+	k, _ := openLock(name)
+	defer k.Close()
+	if ok, err := tryLock(k); ok || err != nil {
+		t.Errorf("tryLock on a held lock: %v %v", ok, err)
+	}
+	h.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		ok, err := tryLock(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			break
+		}
+		// The wait abandoned above may still hold it for a moment.
+		if time.Now().After(deadline) {
+			t.Fatal("tryLock on a free lock failed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // A lock that arrives after the wait is given up but before the result is

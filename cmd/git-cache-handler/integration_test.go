@@ -5,6 +5,7 @@ package main
 // git-http-backend and real flock. A stub `git` first on PATH can slow down
 // or hang `remote update` or the credential probe, can leave a partial pack
 // behind, can SIGKILL an update, and records updates and credential probes.
+// The handler's TMPDIR, which holds the probes' scratch repos, is per fixture.
 
 import (
 	"bytes"
@@ -46,13 +47,22 @@ for a in "$@"; do
     if [ -n "$HANG_UPDATE" ]; then echo $$ > "$STUB_OUT/hang.pid"; exec sleep 1000; fi
     [ -n "$SLOW_UPDATE" ] && sleep "$SLOW_UPDATE"
     echo update >> "$STUB_OUT/updates"
+    echo update >> "$STUB_OUT/events"
   fi
   [ "$a" = --dry-run ] && [ -n "$KILL_PROBE_AFTER" ] && { sleep "$KILL_PROBE_AFTER"; kill -KILL $$; }
   if [ "$a" = --dry-run ] && [ -n "$HANG_PROBE" ]; then echo $$ > "$STUB_OUT/hang.pid"; exec sleep 1000; fi
-  [ "$a" = --dry-run ] && echo probe >> "$STUB_OUT/probes"
+  if [ "$a" = --dry-run ]; then
+    echo probe >> "$STUB_OUT/probes"
+    echo "$*" >> "$STUB_OUT/probe-args"
+    [ -n "$SLOW_PROBE" ] && sleep "$SLOW_PROBE"
+    "%[1]s" "$@"
+    rc=$?
+    echo probe-done >> "$STUB_OUT/events"
+    exit $rc
+  fi
   if [ "$a" = --exec-path ] && [ -n "$FAKE_EXEC_PATH" ]; then echo "$FAKE_EXEC_PATH"; exit 0; fi
 done
-exec %s "$@"
+exec "%[1]s" "$@"
 `
 
 type fixture struct {
@@ -64,6 +74,7 @@ type fixture struct {
 	gitconfig string
 	stubOut   string
 	stubDir   string
+	tmp       string
 	sink      *syslogSink
 	flags     []string
 }
@@ -95,10 +106,11 @@ func newFixture(t *testing.T, flags ...string) *fixture {
 		gitconfig: filepath.Join(dir, "gitconfig"),
 		stubOut:   filepath.Join(dir, "stub-out"),
 		stubDir:   filepath.Join(dir, "stub"),
+		tmp:       filepath.Join(dir, "tmp"),
 		sink:      newSyslogSink(t),
 		flags:     flags,
 	}
-	for _, d := range []string{f.cache, f.stubOut, f.stubDir} {
+	for _, d := range []string{f.cache, f.stubOut, f.stubDir, f.tmp} {
 		if err := os.MkdirAll(d, 0o777); err != nil {
 			t.Fatal(err)
 		}
@@ -185,8 +197,58 @@ func (f *fixture) count(name string) int {
 }
 
 func (f *fixture) resetCounts() {
-	os.Remove(filepath.Join(f.stubOut, "updates"))
-	os.Remove(filepath.Join(f.stubOut, "probes"))
+	for _, name := range []string{"updates", "probes", "probe-args", "events"} {
+		os.Remove(filepath.Join(f.stubOut, name))
+	}
+}
+
+func (f *fixture) lines(name string) []string {
+	b, _ := os.ReadFile(filepath.Join(f.stubOut, name))
+	return strings.Fields(strings.TrimSpace(string(b)))
+}
+
+// expectNoScratch checks that no credential check left its scratch repo.
+func (f *fixture) expectNoScratch() {
+	f.t.Helper()
+	entries, err := os.ReadDir(f.tmp)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, e := range entries {
+		f.t.Errorf("left in TMPDIR: %s", e.Name())
+	}
+}
+
+// expectProbesInScratch checks that every credential check ran in a scratch
+// repo under TMPDIR, not in the mirror.
+func (f *fixture) expectProbesInScratch() {
+	f.t.Helper()
+	b, _ := os.ReadFile(filepath.Join(f.stubOut, "probe-args"))
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if line == "" {
+			continue
+		}
+		if !strings.Contains(line, " -C "+f.tmp+"/gitproxy-probe-") || strings.Contains(line, f.mirror()) {
+			f.t.Errorf("credential check not run in a scratch repo: %s", line)
+		}
+	}
+}
+
+// snapshot lists the files under dir with their sizes and modification times.
+func snapshot(t *testing.T, dir string) string {
+	t.Helper()
+	var b strings.Builder
+	err := filepath.Walk(dir, func(p string, fi os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(&b, "%s %d %d\n", p, fi.Size(), fi.ModTime().UnixNano())
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
 }
 
 type response struct {
@@ -218,6 +280,7 @@ func (f *fixture) requestPath(pathInfo string, env ...string) response {
 		runAsHandler+"=1",
 		"PATH="+f.stubDir+":"+os.Getenv("PATH"),
 		"STUB_OUT="+f.stubOut,
+		"TMPDIR="+f.tmp,
 		"PATH_INFO="+pathInfo,
 		"REQUEST_METHOD=GET",
 		"QUERY_STRING=service=git-upload-pack")
@@ -388,12 +451,15 @@ func TestQueuedRequestsCoalesce(t *testing.T) {
 	if n := f.count("updates"); n != 1 {
 		t.Errorf("%d upstream updates, want 1", n)
 	}
-	if n := f.count("probes"); n != 1 {
-		t.Errorf("%d credential probes, want 1", n)
+	// Both checked their credentials before queueing; the updater's check
+	// went unused.
+	if n := f.count("probes"); n != 2 {
+		t.Errorf("%d credential probes, want 2", n)
 	}
-	if n := f.logged(`^Skipped update of 'https://github.com/o/r.git': an update that started \d+ ms after this request arrived succeeded$`); n != 1 {
+	if n := f.logged(`^Skipped update of 'https://github.com/o/r.git': an update that started \d+ ms after this request arrived succeeded \(credentials checked before waiting for the lock\)$`); n != 1 {
 		t.Errorf("%d skips logged, want 1", n)
 	}
+	f.expectNoScratch()
 }
 
 func TestLateArrivalDoesNotSkip(t *testing.T) {
@@ -552,6 +618,382 @@ func TestSkipProbeUpstreamAuth(t *testing.T) {
 				t.Errorf("upload-pack POST responses %q, want one bare flush", got)
 			}
 		})
+	}
+}
+
+func TestUncontendedNoEarlyProbe(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.warm()
+
+	// The lock is free: the request updates without checking its credentials
+	// separately.
+	f.commit("two")
+	if r := f.request(); !r.served() {
+		t.Fatalf("not served: rc %d\n%s", r.rc, r.out)
+	}
+	if n := f.count("updates"); n != 1 {
+		t.Errorf("%d upstream updates, want 1", n)
+	}
+	if n := f.count("probes"); n != 0 {
+		t.Errorf("%d credential probes, want 0", n)
+	}
+
+	// Waiting for a mirror that does not exist yet checks nothing early
+	// either: the request clones.
+	if err := os.RemoveAll(f.mirror()); err != nil {
+		t.Fatal(err)
+	}
+	f.resetCounts()
+	release := f.holdLock()
+	ch := f.requestAsync()
+	time.Sleep(500 * time.Millisecond)
+	release()
+	if r := <-ch; !r.served() {
+		t.Fatalf("clone not served: rc %d\n%s", r.rc, r.out)
+	}
+	if n := f.count("probes"); n != 0 {
+		t.Errorf("%d credential probes, want 0", n)
+	}
+	f.expectLogged(`^Starting cache git clone of 'https://github.com/o/r.git'$`)
+	f.expectNoScratch()
+}
+
+func TestQueuedSkipsCheckCredentialsInParallel(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.warm()
+
+	// n requests queue behind a lock holder, each after a credential check
+	// that takes 1s. Checked one by one under the lock, the skips would take
+	// n-1 seconds after the update.
+	const n = 4
+	env := []string{"SLOW_PROBE=1", "SLOW_UPDATE=1", authHeader}
+	release := f.holdLock()
+	var chans []<-chan response
+	for i := 0; i < n; i++ {
+		chans = append(chans, f.requestAsync(env...))
+	}
+	time.Sleep(1500 * time.Millisecond)
+	release()
+	var finished []time.Time
+	for _, ch := range chans {
+		r := <-ch
+		if !r.served() {
+			t.Errorf("not served: rc %d\n%s", r.rc, r.out)
+		}
+		finished = append(finished, time.Now())
+	}
+	if n := f.count("updates"); n != 1 {
+		t.Errorf("%d upstream updates, want 1", n)
+	}
+	if got := f.count("probes"); got != n {
+		t.Errorf("%d credential probes, want %d", got, n)
+	}
+	if got := f.logged(`^Skipped update of 'https://github.com/o/r.git': an update that started \d+ ms after this request arrived succeeded \(credentials checked before waiting for the lock\)$`); got != n-1 {
+		t.Errorf("%d skips logged, want %d", got, n-1)
+	}
+	// Every check finished before the update did, so no skip talked to
+	// upstream while it held the lock.
+	want := strings.Repeat("probe-done ", n) + "update"
+	if got := strings.Join(f.lines("events"), " "); got != want {
+		t.Errorf("events %q, want %q", got, want)
+	}
+	first, last := finished[0], finished[0]
+	for _, t := range finished {
+		if t.Before(first) {
+			first = t
+		}
+		if t.After(last) {
+			last = t
+		}
+	}
+	// Responses arrive in channel order, so this bounds the spread from above.
+	if d := last.Sub(first); d > 1500*time.Millisecond {
+		t.Errorf("responses spread over %v", d)
+	}
+	f.expectProbesInScratch()
+	f.expectNoScratch()
+}
+
+func TestRefusedBeforeWaiting(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, "-lock-wait=10s")
+	f.warm()
+	srv, _ := f.authUpstream()
+	f.setInsteadOf(srv.URL + "/")
+	before := snapshot(t, f.mirror())
+
+	// Refused credentials are answered without waiting for the lock, which
+	// the holder keeps throughout.
+	release := f.holdLock()
+	defer release()
+	for _, tc := range []struct{ env, status, logged string }{
+		{"HTTP_AUTHORIZATION=Basic YmFkOmJhZA==", "Status: 403 Forbidden", `^Failed in \d+ seconds$`},
+		{"", "Status: 401 Unauthorized", `^Failed in \d+ seconds, Requesting WWW-Authenticate$`},
+	} {
+		f.sink.reset()
+		var env []string
+		if tc.env != "" {
+			env = append(env, tc.env)
+		}
+		r := f.request(env...)
+		if r.rc != 1 || r.status() != tc.status {
+			t.Errorf("rc %d %q, want %q", r.rc, r.status(), tc.status)
+		}
+		if r.elapsed > 3*time.Second {
+			t.Errorf("answered after %v", r.elapsed)
+		}
+		f.expectLogged(`^Refused before waiting for the lock of 'https://github.com/o/r.git': upstream refused the credentials$`)
+		f.expectLogged(tc.logged)
+		if n := f.logged(`^Skipped update|upstream stalled|Failed to acquire lock`); n != 0 {
+			t.Errorf("refusal logged as a skip, a stall or a lock timeout")
+		}
+	}
+	if n := f.count("updates"); n != 0 {
+		t.Errorf("%d updates", n)
+	}
+	if after := snapshot(t, f.mirror()); after != before {
+		t.Errorf("mirror changed:\n%s\nwas\n%s", after, before)
+	}
+	f.expectProbesInScratch()
+	f.expectNoScratch()
+}
+
+func TestEarlyProbeUnavailableKeepsWaiting(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, "-probe-timeout=1s")
+	f.warm()
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &cgi.Handler{
+		Path: realGit,
+		Args: []string{"http-backend"},
+		Env:  append(f.baseEnv(), "GIT_PROJECT_ROOT="+filepath.Join(f.dir, "up"), "GIT_HTTP_EXPORT_ALL=1"),
+	}
+	// Cuts every ref advertisement short.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/info/refs") {
+			w = &cutWriter{w, 20}
+		}
+		backend.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	// A check that fails in a way that means upstream is unavailable does not
+	// end the wait. Once the skip comes, its failure is answered as before.
+	for _, tc := range []struct {
+		name   string
+		env    string
+		logged string
+	}{
+		{"cap", "HANG_PROBE=1", `^Failed in \d+ seconds: credential check exceeded the 1s cap \(rc=124\)$`},
+		{"cut", "", `^Failed in \d+ seconds: upstream stalled or timed out \(rc=\d+\)$`},
+	} {
+		if tc.name == "cut" {
+			f.setInsteadOf(srv.URL + "/")
+		}
+		f.sink.reset()
+		release := f.holdLock()
+		var env []string
+		if tc.env != "" {
+			env = append(env, tc.env)
+		}
+		ch := f.requestAsync(append(env, authHeader)...)
+		time.Sleep(3 * time.Second)
+		select {
+		case r := <-ch:
+			t.Fatalf("%s: answered %q while the lock was held", tc.name, r.status())
+		default:
+		}
+		if err := writeStamp(f.mirror()+".updated", time.Now().UnixNano()); err != nil {
+			t.Fatal(err)
+		}
+		release()
+		r := <-ch
+		if r.status() != "Status: 503 Service Unavailable" {
+			t.Errorf("%s: %q, want 503", tc.name, r.status())
+		}
+		f.expectLogged(tc.logged)
+		f.expectLogged(`^Responding 503 for 'https://github.com/o/r.git': upstream fetch stalled or timed out$`)
+		if tc.name == "cap" {
+			pidGone(t, filepath.Join(f.stubOut, "hang.pid"))
+		} else {
+			f.expectLogged(`transfer closed with outstanding read data remaining$`)
+		}
+		f.expectNoScratch()
+	}
+	if n := f.count("updates"); n != 0 {
+		t.Errorf("%d updates", n)
+	}
+}
+
+func TestWaiterUpdatesDespiteFailedCheck(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, env string }{
+		{"hung", "HANG_PROBE=1"},
+		{"killed", "KILL_PROBE_AFTER=0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, "-probe-timeout=1s")
+			f.warm()
+			f.commit("two")
+
+			// A check that fails as if upstream were unavailable does not end
+			// the wait. The holder lets go without a successful update, so the
+			// waiter runs its own and ignores the check.
+			release := f.holdLock()
+			ch := f.requestAsync(tc.env, authHeader)
+			time.Sleep(2 * time.Second)
+			release()
+			r := <-ch
+			if !r.served() {
+				t.Fatalf("not served: rc %d\n%s", r.rc, r.out)
+			}
+			if r.elapsed > 5*time.Second {
+				t.Errorf("returned after %v", r.elapsed)
+			}
+			if n := f.count("updates"); n != 1 {
+				t.Errorf("%d upstream updates, want 1", n)
+			}
+			if got, want := f.git("-C", f.mirror(), "rev-parse", "main"), f.git("-C", f.work, "rev-parse", "HEAD"); got != want {
+				t.Errorf("mirror at %s, upstream at %s", got, want)
+			}
+			f.expectLogged(`^Succeeded in \d+ seconds, refs 1 -> 1$`)
+			if n := f.logged(`^Skipped update|^Failed|killed by signal|cap`); n != 0 {
+				t.Errorf("the unused credential check was logged")
+			}
+			if tc.name == "hung" {
+				pidGone(t, filepath.Join(f.stubOut, "hang.pid"))
+			}
+			f.expectNoScratch()
+		})
+	}
+}
+
+func TestLockWaitCountsFromArrival(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		lockWait  string
+		slowProbe string
+	}{
+		// The check takes half of the wait.
+		{"part", "2s", "1"},
+		// The check takes all of it, leaving no wait.
+		{"all", "1s", "2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, "-lock-wait="+tc.lockWait)
+			f.warm()
+
+			release := f.holdLock()
+			defer release()
+			r := f.request("SLOW_PROBE="+tc.slowProbe, authHeader)
+			if r.status() != "Status: 503 Service Unavailable" || r.rc != 1 {
+				t.Errorf("rc %d %q, want 503", r.rc, r.status())
+			}
+			if r.elapsed < 2*time.Second || r.elapsed > 2800*time.Millisecond {
+				t.Errorf("gave up after %v, want about 2s", r.elapsed)
+			}
+			if n := f.count("probes"); n != 1 {
+				t.Errorf("%d credential probes, want 1", n)
+			}
+			f.expectLogged(`^Failed to acquire lock for ` + regexp.QuoteMeta(f.mirror()) + `\.lock within ` + strings.TrimSuffix(tc.lockWait, "s") + ` seconds$`)
+			f.expectNoScratch()
+		})
+	}
+}
+
+func TestEarlyProbeLeavesMirrorAlone(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.warm()
+	before := snapshot(t, f.mirror())
+
+	if r := f.requestAfterUpdate(authHeader); !r.served() {
+		t.Fatalf("not served: rc %d\n%s", r.rc, r.out)
+	}
+	f.expectLogged(`\(credentials checked before waiting for the lock\)$`)
+	if n := f.count("probes"); n != 1 {
+		t.Errorf("%d credential probes, want 1", n)
+	}
+	if after := snapshot(t, f.mirror()); after != before {
+		t.Errorf("mirror changed:\n%s\nwas\n%s", after, before)
+	}
+	f.expectProbesInScratch()
+	f.expectNoScratch()
+}
+
+// A request that gets the lock at once may still find an update that started
+// after it arrived. It then checks its credentials there and then, after
+// letting the lock go. Run in-process to place the stamp in that window.
+func TestSkipWithoutWaitChecksCredentials(t *testing.T) {
+	f := newFixture(t)
+	f.warm()
+	for _, kv := range append(f.baseEnv(),
+		"PATH="+f.stubDir+":"+os.Getenv("PATH"),
+		"STUB_OUT="+f.stubOut,
+		"TMPDIR="+f.tmp) {
+		k, v, _ := strings.Cut(kv, "=")
+		t.Setenv(k, v)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		gone   bool
+		want   result
+		logged string
+	}{
+		{"accepted", false, resultServe, `^Skipped update of 'https://github.com/o/r.git': an update that started \d+ ms after this request arrived succeeded$`},
+		{"refused", true, resultDenied, `^Failed in \d+ seconds, Requesting WWW-Authenticate$`},
+	} {
+		if tc.gone {
+			if err := os.Rename(f.upstream, f.upstream+".gone"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.sink.reset()
+		f.resetCounts()
+		lock, err := openLock(f.mirror() + ".lock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := tryLock(lock); !ok || err != nil {
+			t.Fatalf("lock: %v %v", ok, err)
+		}
+		arrival := time.Now().Add(-time.Second).UnixNano()
+		if err := writeStamp(f.mirror()+".updated", time.Now().UnixNano()); err != nil {
+			t.Fatal(err)
+		}
+		log := openSyslog(f.sink.path)
+		var w bytes.Buffer
+		op := &operation{cfg: defaultConfig(), repo: newRepo(f.cache, "/github.com/o/r.git/info/refs"),
+			log: log, w: &w, arrival: arrival, lock: lock}
+		got := op.run(nil)
+		log.Close()
+
+		if got != tc.want {
+			t.Errorf("%s: result %d, want %d\n%s", tc.name, got, tc.want, w.String())
+		}
+		f.expectLogged(tc.logged)
+		if n := f.count("probes"); n != 1 {
+			t.Errorf("%s: %d credential probes, want 1", tc.name, n)
+		}
+		if n := f.count("updates"); n != 0 {
+			t.Errorf("%s: %d updates", tc.name, n)
+		}
+		// The skip let the lock go.
+		other := lockedBy(t, f.mirror()+".lock")
+		other.Close()
+		lock.Close()
+		f.expectProbesInScratch()
+		f.expectNoScratch()
 	}
 }
 

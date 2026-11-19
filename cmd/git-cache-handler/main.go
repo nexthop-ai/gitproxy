@@ -177,17 +177,6 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 	// moment is at least as fresh as one this request would run itself.
 	arrival := time.Now().UnixNano()
 
-	locked, err := lockWithTimeout(lock, cfg.lockWait)
-	if err != nil {
-		failed(err)
-		return false
-	}
-	if !locked {
-		log.Printf("Failed to acquire lock for %s within %d seconds", r.lockFile, int(cfg.lockWait/time.Second))
-		unavailable("timed out waiting for another update of this repository")
-		return false
-	}
-
 	op := operation{
 		cfg:     cfg,
 		repo:    r,
@@ -195,9 +184,46 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 		w:       w,
 		auth:    os.Getenv("HTTP_AUTHORIZATION"),
 		arrival: arrival,
-		lock:    lock,
 	}
-	res := op.run()
+
+	locked, err := tryLock(lock)
+	if err != nil {
+		failed(err)
+		return false
+	}
+	var early *probeResult
+	if !locked {
+		// Only a request that has to wait checks its credentials first, so one
+		// that never waits never pays for a check its update makes moot. The
+		// waiters queued behind an update check theirs in parallel, rather than
+		// one by one under the lock when they skip.
+		if isDir(r.path) && op.gitRepo(nil, nil, "rev-parse", "--git-dir") == nil {
+			p := op.probe()
+			// The update would be refused the same way, so waiting gains nothing.
+			if op.refused(p) {
+				log.Printf("Refused before waiting for the lock of '%s': upstream refused the credentials", r.url)
+				op.logProbe(p)
+				op.probeFailed(p)
+				return false
+			}
+			early = &p
+		}
+		// Counted from arrival: the check comes out of the wait, so lockWait
+		// plus updateTimeout still bounds the request for nginx.
+		locked, err = lockWithTimeout(lock, cfg.lockWait-time.Since(time.Unix(0, arrival)))
+		if err != nil {
+			failed(err)
+			return false
+		}
+		if !locked {
+			log.Printf("Failed to acquire lock for %s within %d seconds", r.lockFile, int(cfg.lockWait/time.Second))
+			unavailable("timed out waiting for another update of this repository")
+			return false
+		}
+	}
+
+	op.lock = lock
+	res := op.run(early)
 	lock.Close()
 
 	switch res {
