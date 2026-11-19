@@ -33,7 +33,7 @@ func defaultConfig() config {
 	return config{
 		cacheRoot: "/var/www/git-cache",
 		// lockWait plus updateTimeout must stay under nginx's
-		// fastcgi_read_timeout (500s), or nginx gives up first with a 502.
+		// fastcgi_read_timeout (500s), or nginx gives up first with a 504.
 		lockWait: 300 * time.Second,
 		// Hard cap on an update of an existing mirror (normally 1-12s). Every
 		// waiter queues behind it.

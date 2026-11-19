@@ -119,7 +119,7 @@ server {
 
     location ~ .*/(?:info/refs|git-upload-pack)$ {
         # Must exceed the 300 s lock wait plus the 120 s update cap, or nginx
-        # gives up first with a 502.
+        # gives up first with a 504.
         fastcgi_read_timeout 500;
         fastcgi_send_timeout 500;
 
