@@ -146,6 +146,13 @@ server {
 }
 ```
 
+The handler fetches from whatever host the first path segment names, from the
+proxy's own network and with only the caller's credentials. If the proxy can
+reach hosts its clients should not, such as internal git servers or services
+that trust the proxy's address, restrict the location to the hosts it should
+serve, for example
+`location ~ ^/github\.com/[^/]+/[^/]+/(?:info/refs|git-upload-pack)$`.
+
 On RedHat with SELinux enforcing, nginx (`httpd_t`) may also need a policy
 module allowing it to connect to fcgiwrap's socket.
 
