@@ -75,8 +75,17 @@ func TestVersionFlag(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-version")
 	cmd.Env = append(os.Environ(), runAsHandler+"=1", "PATH_INFO=/github.com/o/r.git/info/refs")
 	out, err := cmd.Output()
-	if err != nil || string(out) != version+"\n" {
-		t.Errorf("-version: %q, %v; want %q", out, err, version+"\n")
+	if want := versionString() + "\n"; err != nil || string(out) != want {
+		t.Errorf("-version: %q, %v; want %q", out, err, want)
+	}
+}
+
+// A version set at link time wins over the module version in the build info.
+func TestVersionString(t *testing.T) {
+	defer func(v string) { version = v }(version)
+	version = "v9.9.9"
+	if got := versionString(); got != "v9.9.9" {
+		t.Errorf("versionString() = %q; want %q", got, "v9.9.9")
 	}
 }
 

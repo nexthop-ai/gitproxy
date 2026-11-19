@@ -56,6 +56,18 @@ func defaultConfig() config {
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
+// versionString is the version set at link time or, for a binary built by
+// `go install ...@vX.Y.Z` without -ldflags, the module version Go recorded.
+func versionString() string {
+	if version != "dev" {
+		return version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return bi.Main.Version
+	}
+	return version
+}
+
 // Search path for a CGI environment without PATH, as a shell would use.
 const defaultPath = "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin"
 
@@ -65,7 +77,7 @@ func main() {
 		os.Exit(2)
 	}
 	if cfg.showVersion {
-		fmt.Println(version)
+		fmt.Println(versionString())
 		os.Exit(0)
 	}
 	os.Exit(run(cfg, os.Stdout))
