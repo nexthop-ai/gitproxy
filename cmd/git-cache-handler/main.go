@@ -150,6 +150,11 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 		writeUnavailable(w, reason)
 		log.Printf("Responding 503 for '%s': %s", r.url, reason)
 	}
+	// Unlike a 503, not worth retrying until someone fixes the mirror.
+	broken := func(reason string) {
+		writeInternalError(w, reason)
+		log.Printf("Responding 500 for '%s': %s", r.url, reason)
+	}
 	// Without a CGI response nginx answers 502, which hides the cause.
 	failed := func(err any) {
 		fmt.Fprintf(os.Stderr, "git-cache-handler: %v\n", err)
@@ -204,8 +209,8 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 		if isDir(r.path) && op.gitRepo(nil, nil, "rev-parse", "--git-dir") == nil {
 			p := op.probe()
 			// The update would be refused the same way, so waiting gains nothing.
-			if op.refused(p) {
-				log.Printf("Refused before waiting for the lock of '%s': upstream refused the credentials", r.url)
+			if why := op.refusal(p); why != "" {
+				log.Printf("Refused before waiting for the lock of '%s': %s", r.url, why)
 				op.logProbe(p)
 				op.probeFailed(p)
 				return false
@@ -234,14 +239,16 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 	}
 
 	op.lock = lock
-	res := op.run(early)
+	res, reason := op.run(early)
 	lock.Close()
 
 	switch res {
 	case resultServe:
 		return true
 	case resultUnavailable:
-		unavailable("upstream fetch stalled or timed out")
+		unavailable(reason)
+	case resultBroken:
+		broken(reason)
 	}
 	return false
 }

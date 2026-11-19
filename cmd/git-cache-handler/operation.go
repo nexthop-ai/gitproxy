@@ -18,8 +18,9 @@ type result int
 
 const (
 	resultServe       result = iota // serve the request from the mirror
-	resultDenied                    // a 401 or 403 response has been written
-	resultUnavailable               // upstream unavailable, or the fetch was capped or killed
+	resultDenied                    // a 401, 403 or 404 response has been written
+	resultUnavailable               // answer 503: worth retrying later
+	resultBroken                    // answer 500: the mirror needs an operator
 )
 
 // operation clones or updates one mirror. It runs under the per-repo lock,
@@ -36,8 +37,9 @@ type operation struct {
 
 // run updates the mirror, or skips that if another request's update covers
 // this one. early is the credential check run before waiting for the lock, if
-// any; an update makes it moot.
-func (o *operation) run(early *probeResult) result {
+// any; an update makes it moot. For a 503 or 500 it also returns the reason
+// to give.
+func (o *operation) run(early *probeResult) (result, string) {
 	start := time.Now()
 	refsBefore := 0
 	var rc int
@@ -65,7 +67,7 @@ func (o *operation) run(early *probeResult) result {
 		// is not something to do unattended. Remove it by hand to let the
 		// clone restart.
 		o.log.Printf("Cache path '%s' is not a git repository, refusing to serve", o.repo.path)
-		rc = 1
+		return resultBroken, "cache path is not a git repository"
 	} else if stamp, ok := o.updatedSinceArrival(); ok {
 		return o.skip(stamp, early)
 	} else {
@@ -111,6 +113,7 @@ func (o *operation) run(early *probeResult) result {
 			}
 		} else {
 			o.log.Printf("Refusing to serve '%s': mirror config could not be repaired", o.repo.url)
+			return resultBroken, "mirror config could not be repaired"
 		}
 	}
 
@@ -129,14 +132,14 @@ func (o *operation) run(early *probeResult) result {
 	// Ref counts make a silently-frozen mirror greppable: a cache reporting
 	// the same count for weeks while upstream moves is otherwise invisible.
 	o.log.Printf("Succeeded in %d seconds, refs %d -> %d", secs, refsBefore, o.countRefs())
-	return resultServe
+	return resultServe, ""
 }
 
 // skip serves a request whose update another one already covered, provided
 // upstream accepts the caller's credentials. The check touches neither the
 // mirror nor the stamp, so the lock is let go first: the requests queued
 // behind this one need not wait for it.
-func (o *operation) skip(stamp int64, early *probeResult) result {
+func (o *operation) skip(stamp int64, early *probeResult) (result, string) {
 	o.lock.Close()
 	var p probeResult
 	how := ""
@@ -152,51 +155,93 @@ func (o *operation) skip(stamp int64, early *probeResult) result {
 	if p.rc == 0 {
 		o.log.Printf("Skipped update of '%s': an update that started %d ms after this request arrived succeeded%s",
 			o.repo.url, (stamp-o.arrival)/1000000, how)
-		return resultServe
+		return resultServe, ""
 	}
 	return o.probeFailed(p)
 }
 
-// failureCause says why an upstream command that ended with rc is to be
-// answered with a 503, or returns "" if upstream refused the credentials.
-func failureCause(rc int, timedOut bool, out, capped string) string {
-	// Answered with 503: a 401/403 here would read as an auth problem.
+// verdict is how a failed upstream command is answered. Only output that
+// positively says upstream turned the request down gets a 4xx, which clients
+// must not retry; anything else gets a 503 and Retry-After.
+type verdict int
+
+const (
+	verdictStalled  verdict = iota // 503: capped, killed, or upstream unavailable
+	verdictNotFound                // 401 without credentials, 404 with
+	verdictRefused                 // 401 without credentials, 403 with
+	verdictFailed                  // 503: a failure not recognized
+)
+
+// classify says how to answer an upstream command that ended with rc. For a
+// 503 it also returns the cause to log.
+func classify(rc int, timedOut bool, out, capped string) (verdict, string) {
 	// Decided by whether the deadline fired, not by rc: a command the OOM
 	// killer took down mid-cap ends with rcKilled too.
 	if timedOut {
-		return capped
+		return verdictStalled, capped
 	}
 	// Any other death by signal came from outside, e.g. the OOM killer.
 	if rc > 128 {
-		return fmt.Sprintf("killed by signal %d", rc-128)
+		return verdictStalled, fmt.Sprintf("killed by signal %d", rc-128)
 	}
 	if upstreamUnavailable(out) {
-		return "upstream stalled or timed out"
+		return verdictStalled, "upstream stalled or timed out"
 	}
-	return ""
+	if notFoundRE.MatchString(out) {
+		return verdictNotFound, ""
+	}
+	if refusedRE.MatchString(out) {
+		return verdictRefused, ""
+	}
+	return verdictFailed, "upstream fetch failed"
 }
 
-// fail logs a failed upstream command and, if upstream refused the
-// credentials, writes the 401 or 403.
-func (o *operation) fail(secs int64, rc int, timedOut bool, out, capped string) result {
-	if cause := failureCause(rc, timedOut, out, capped); cause != "" {
+// fail logs a failed upstream command and, if upstream turned the request
+// down, writes the 401, 403 or 404. For a 503 it returns the reason to give.
+func (o *operation) fail(secs int64, rc int, timedOut bool, out, capped string) (result, string) {
+	v, cause := classify(rc, timedOut, out, capped)
+	switch v {
+	case verdictStalled:
 		o.log.Printf("Failed in %d seconds: %s (rc=%d)", secs, cause, rc)
-		return resultUnavailable
+		return resultUnavailable, "upstream fetch stalled or timed out"
+	case verdictFailed:
+		o.log.Printf("Failed in %d seconds: %s (rc=%d)", secs, cause, rc)
+		return resultUnavailable, "upstream fetch failed"
 	}
-	if o.auth == "" {
+	// Without credentials, a 401 lets git retry with those it has stored.
+	switch {
+	case v == verdictNotFound:
+		if o.auth == "" {
+			writeUnauthorized(o.w)
+		} else {
+			writeNotFound(o.w)
+		}
+		o.log.Printf("Failed in %d seconds: repository not found upstream", secs)
+	case o.auth == "":
 		writeUnauthorized(o.w)
 		o.log.Printf("Failed in %d seconds, Requesting WWW-Authenticate", secs)
-	} else {
+	default:
 		writeForbidden(o.w)
 		o.log.Printf("Failed in %d seconds", secs)
 	}
-	return resultDenied
+	return resultDenied, ""
 }
 
 var unavailableRE = regexp.MustCompile(
 	`Operation too slow|Recv failure|Failed to connect|Could not resolve host` +
 		`|transfer closed|Transferred a partial file|early EOF|unexpected disconnect` +
 		`|curl 92|not closed cleanly|returned error: 5[0-9][0-9]`)
+
+// git's message for an upstream 404. GitHub answers a private repository the
+// credentials can't see with one too.
+var notFoundRE = regexp.MustCompile(`fatal: repository '[^']*' not found`)
+
+// git's messages for an upstream 401, after which it asks for credentials it
+// has no way to get or gives up on those it sent, and for a 401 or 403 it
+// reports as is.
+var refusedRE = regexp.MustCompile(
+	`could not read Username|could not read Password|Authentication failed for` +
+		`|The requested URL returned error: 40[13]`)
 
 // upstreamUnavailable reports whether the output of a failed upstream command
 // means upstream is unavailable rather than that it refused the credentials:

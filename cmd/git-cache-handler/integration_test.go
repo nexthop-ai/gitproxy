@@ -424,24 +424,44 @@ func TestCloneThenUpdate(t *testing.T) {
 		t.Errorf("update without leftovers logged %d tmp_pack lines", n)
 	}
 
-	// A failed update answers 401 without credentials, 403 with, and leaves
-	// the stamp alone.
-	if err := os.Rename(f.upstream, f.upstream+".gone"); err != nil {
-		t.Fatal(err)
-	}
+	// An update upstream refuses answers 401 without credentials, 403 with
+	// bad ones, and leaves the stamp alone.
+	srv, _ := f.authUpstream()
+	f.setInsteadOf(srv.URL + "/")
 	f.sink.reset()
 	r = f.request()
 	want401 := "Status: 401 Unauthorized\nContent-Type: text/html\nWWW-Authenticate: Basic realm=\"Git\", charset=\"UTF-8\"\n\n<html><body>401 Unauthorized</body></html>\n"
 	if r.out != want401 || r.rc != 1 {
-		t.Errorf("failed update: rc %d\n%s", r.rc, r.out)
+		t.Errorf("refused update: rc %d\n%s", r.rc, r.out)
 	}
-	f.expectLogged(`does not appear to be a git repository$`)
+	f.expectLogged(`^fatal: could not read Username for 'http://127\.0\.0\.1:\d+': No such device or address$`)
 	f.expectLogged(`^Failed in \d+ seconds, Requesting WWW-Authenticate$`)
-	r = f.request(authHeader)
-	if r.status() != "Status: 403 Forbidden" {
-		t.Errorf("failed update with credentials: %q", r.status())
+	r = f.request("HTTP_AUTHORIZATION=Basic YmFkOmJhZA==")
+	want403 := "Status: 403 Forbidden\nContent-Type: text/html\n\n<html><body>403 Forbidden</body></html>\n"
+	if r.out != want403 || r.rc != 1 {
+		t.Errorf("refused update with credentials: rc %d\n%s", r.rc, r.out)
 	}
 	f.expectLogged(`^Failed in \d+ seconds$`)
+	if f.stamp() != s2 {
+		t.Errorf("refused update changed the stamp")
+	}
+
+	// Any other failure answers 503 either way, and leaves the stamp alone.
+	f.setInsteadOf("file://" + f.dir + "/up/")
+	if err := os.Rename(f.upstream, f.upstream+".gone"); err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range [][]string{nil, {authHeader}} {
+		f.sink.reset()
+		r = f.request(env...)
+		want503 := "Status: 503 Service Unavailable\nRetry-After: 30\nContent-Type: text/plain\n\ngit cache unavailable: upstream fetch failed\n"
+		if r.out != want503 || r.rc != 1 {
+			t.Errorf("failed update, credentials %v: rc %d\n%s", env, r.rc, r.out)
+		}
+		f.expectLogged(`does not appear to be a git repository$`)
+		f.expectLogged(`^Failed in \d+ seconds: upstream fetch failed \(rc=\d+\)$`)
+		f.expectLogged(`^Responding 503 for 'https://github.com/o/r.git': upstream fetch failed$`)
+	}
 	if f.stamp() != s2 {
 		t.Errorf("failed update changed the stamp")
 	}
@@ -510,12 +530,16 @@ func TestSkipChecksCredentials(t *testing.T) {
 	if err := os.Rename(f.upstream, f.upstream+".gone"); err != nil {
 		t.Fatal(err)
 	}
-	if r := f.requestAfterUpdate(); r.status() != "Status: 401 Unauthorized" {
-		t.Errorf("failed probe on skip path: %q, want 401", r.status())
+	// A check that fails without a refusal is answered like such an update.
+	if r := f.requestAfterUpdate(); r.status() != "Status: 503 Service Unavailable" {
+		t.Errorf("failed probe on skip path: %q, want 503", r.status())
 	}
 	if f.logged(`^Skipped update`) != 0 {
 		t.Error("failed probe logged a skip")
 	}
+	f.expectLogged(`^Failed in \d+ seconds: upstream fetch failed \(rc=\d+\)$`)
+	f.expectLogged(`^Responding 503 for 'https://github.com/o/r.git': upstream fetch failed$`)
+	f.expectEarlyFailure(`upstream fetch failed`)
 	if err := os.Rename(f.upstream+".gone", f.upstream); err != nil {
 		t.Fatal(err)
 	}
@@ -736,17 +760,24 @@ func TestRefusedBeforeWaiting(t *testing.T) {
 	f := newFixture(t, "-lock-wait=10s")
 	f.warm()
 	srv, _ := f.authUpstream()
-	f.setInsteadOf(srv.URL + "/")
+	status := statusUpstream(t)
 	before := snapshot(t, f.mirror())
 
-	// Refused credentials are answered without waiting for the lock, which
-	// the holder keeps throughout.
+	// Refused credentials, or a repository they can't see, are answered
+	// without waiting for the lock, which the holder keeps throughout.
 	release := f.holdLock()
 	defer release()
-	for _, tc := range []struct{ env, status, logged string }{
-		{"HTTP_AUTHORIZATION=Basic YmFkOmJhZA==", "Status: 403 Forbidden", `^Failed in \d+ seconds$`},
-		{"", "Status: 401 Unauthorized", `^Failed in \d+ seconds, Requesting WWW-Authenticate$`},
+	const (
+		refused  = "upstream refused the credentials"
+		notFound = "repository not found upstream"
+	)
+	for _, tc := range []struct{ base, env, status, why, logged string }{
+		{srv.URL + "/", "HTTP_AUTHORIZATION=Basic YmFkOmJhZA==", "Status: 403 Forbidden", refused, `^Failed in \d+ seconds$`},
+		{srv.URL + "/", "", "Status: 401 Unauthorized", refused, `^Failed in \d+ seconds, Requesting WWW-Authenticate$`},
+		{status.URL + "/404/", authHeader, "Status: 404 Not Found", notFound, `^Failed in \d+ seconds: repository not found upstream$`},
+		{status.URL + "/404/", "", "Status: 401 Unauthorized", notFound, `^Failed in \d+ seconds: repository not found upstream$`},
 	} {
+		f.setInsteadOf(tc.base)
 		f.sink.reset()
 		var env []string
 		if tc.env != "" {
@@ -759,7 +790,7 @@ func TestRefusedBeforeWaiting(t *testing.T) {
 		if r.elapsed > 3*time.Second {
 			t.Errorf("answered after %v", r.elapsed)
 		}
-		f.expectLogged(`^Refused before waiting for the lock of 'https://github.com/o/r.git': upstream refused the credentials$`)
+		f.expectLogged(`^Refused before waiting for the lock of 'https://github.com/o/r.git': ` + tc.why + `$`)
 		f.expectLogged(tc.logged)
 		if n := f.logged(`^Skipped update|upstream stalled|Failed to acquire lock`); n != 0 {
 			t.Errorf("refusal logged as a skip, a stall or a lock timeout")
@@ -798,22 +829,26 @@ func TestEarlyProbeUnavailableKeepsWaiting(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
+	status := statusUpstream(t)
 	fileBase := "file://" + f.dir + "/up/"
 
-	// A check that fails in a way that means upstream is unavailable does not
-	// end the wait. The skip then checks again: it serves the request if
-	// upstream has recovered since, and otherwise answers the fresh failure
-	// like a failed update.
+	// A check that fails in any way but a refusal does not end the wait. The
+	// skip then checks again: it serves the request if upstream has recovered
+	// since, and otherwise answers the fresh failure like a failed update.
 	for _, tc := range []struct {
 		name      string
 		base      string
 		env       []string
 		recovered bool
 		logged    string
+		reason    string
+		early     string // why the check from before the wait failed
 	}{
-		{"cap", fileBase, []string{"HANG_PROBE=1", authHeader}, false, `^Failed in \d+ seconds: credential check exceeded the 1s cap \(rc=124\)$`},
-		{"cut", srv.URL + "/", []string{authHeader}, false, `^Failed in \d+ seconds: upstream stalled or timed out \(rc=\d+\)$`},
-		{"cut then recovered", srv.URL + "/", []string{authHeader}, true, ""},
+		{"cap", fileBase, []string{"HANG_PROBE=1", authHeader}, false, `^Failed in \d+ seconds: credential check exceeded the 1s cap \(rc=124\)$`, "upstream fetch stalled or timed out", `credential check exceeded the 1s cap`},
+		{"cut", srv.URL + "/", []string{authHeader}, false, `^Failed in \d+ seconds: upstream stalled or timed out \(rc=\d+\)$`, "upstream fetch stalled or timed out", `upstream stalled or timed out`},
+		{"cut then recovered", srv.URL + "/", []string{authHeader}, true, "", "", `upstream stalled or timed out`},
+		// Without credentials, as a refusal would be answered with a 401.
+		{"unrecognized", status.URL + "/418/", nil, false, `^Failed in \d+ seconds: upstream fetch failed \(rc=\d+\)$`, "upstream fetch failed", `upstream fetch failed`},
 	} {
 		f.setInsteadOf(tc.base)
 		f.sink.reset()
@@ -835,11 +870,7 @@ func TestEarlyProbeUnavailableKeepsWaiting(t *testing.T) {
 		released := time.Now()
 		release()
 		r := <-ch
-		early := `upstream stalled or timed out`
-		if tc.name == "cap" {
-			early = `credential check exceeded the 1s cap`
-		}
-		f.expectEarlyFailure(early)
+		f.expectEarlyFailure(tc.early)
 		if tc.recovered {
 			// Only the check from before the wait failed, so this is its output.
 			f.expectLogged(`transfer closed with outstanding read data remaining$`)
@@ -855,10 +886,13 @@ func TestEarlyProbeUnavailableKeepsWaiting(t *testing.T) {
 				t.Errorf("%s: %q, want 503", tc.name, r.status())
 			}
 			f.expectLogged(tc.logged)
-			f.expectLogged(`^Responding 503 for 'https://github.com/o/r.git': upstream fetch stalled or timed out$`)
+			f.expectLogged(`^Responding 503 for 'https://github.com/o/r.git': ` + tc.reason + `$`)
 			if n := f.logged(`^Skipped update`); n != 0 {
 				t.Errorf("%s: logged a skip", tc.name)
 			}
+		}
+		if n := f.logged(`^Refused before waiting`); n != 0 {
+			t.Errorf("%s: logged a refusal", tc.name)
 		}
 		// The stub records no hung check, but the check from before the wait
 		// was capped long before the lock was let go.
@@ -874,6 +908,8 @@ func TestEarlyProbeUnavailableKeepsWaiting(t *testing.T) {
 			pidGone(t, filepath.Join(f.stubOut, "hang.pid"))
 		case "cut":
 			f.expectLogged(`transfer closed with outstanding read data remaining$`)
+		case "unrecognized":
+			f.expectLogged(`returned error: 418$`)
 		}
 		if n := f.count("updates"); n != 0 {
 			t.Errorf("%s: %d updates", tc.name, n)
@@ -1000,19 +1036,18 @@ func TestSkipWithoutWaitChecksCredentials(t *testing.T) {
 		t.Setenv(k, v)
 	}
 
+	srv, _ := f.authUpstream()
 	for _, tc := range []struct {
 		name   string
-		gone   bool
+		refuse bool
 		want   result
 		logged string
 	}{
 		{"accepted", false, resultServe, `^Skipped update of 'https://github.com/o/r.git': an update that started \d+ ms after this request arrived succeeded$`},
 		{"refused", true, resultDenied, `^Failed in \d+ seconds, Requesting WWW-Authenticate$`},
 	} {
-		if tc.gone {
-			if err := os.Rename(f.upstream, f.upstream+".gone"); err != nil {
-				t.Fatal(err)
-			}
+		if tc.refuse {
+			f.setInsteadOf(srv.URL + "/")
 		}
 		f.sink.reset()
 		f.resetCounts()
@@ -1031,7 +1066,7 @@ func TestSkipWithoutWaitChecksCredentials(t *testing.T) {
 		var w bytes.Buffer
 		op := &operation{cfg: defaultConfig(), repo: newRepo(f.cache, "/github.com/o/r.git/info/refs"),
 			log: log, w: &w, arrival: arrival, lock: lock}
-		got := op.run(nil)
+		got, _ := op.run(nil)
 		log.Close()
 
 		if got != tc.want {
@@ -1324,41 +1359,111 @@ func TestStalledUpstreamAborted(t *testing.T) {
 	f.expectLogged(`^Removed 1 tmp_pack files left by the failed fetch$`)
 }
 
-func TestUnavailableUpstream(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.warm()
-
-	// Answers every request with the status that starts its path.
+// statusUpstream answers every request with the status that starts its path,
+// with a challenge for a 401, or with a ref advertisement that is not one for
+// "garbage".
+func statusUpstream(t *testing.T) *httptest.Server {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		code, _ := strconv.Atoi(strings.Split(r.URL.Path, "/")[1])
+		first := strings.Split(r.URL.Path, "/")[1]
+		if first == "garbage" {
+			w.Header().Set("Content-Type", "text/plain")
+			w.Write([]byte("hello world\n"))
+			return
+		}
+		code, _ := strconv.Atoi(first)
+		if code == http.StatusUnauthorized {
+			w.Header().Set("WWW-Authenticate", `Basic realm="x"`)
+		}
 		w.WriteHeader(code)
 	}))
 	t.Cleanup(srv.Close)
+	return srv
+}
 
-	for _, tc := range []struct {
-		base, status, logged string
+func TestUpstreamErrorStatus(t *testing.T) {
+	t.Parallel()
+	srv := statusUpstream(t)
+	const (
+		stalled  = `^Failed in \d+ seconds: upstream stalled or timed out \(rc=\d+\)$`
+		failed   = `^Failed in \d+ seconds: upstream fetch failed \(rc=\d+\)$`
+		notFound = `^Failed in \d+ seconds: repository not found upstream$`
+		askAuth  = `^Failed in \d+ seconds, Requesting WWW-Authenticate$`
+		refused  = `^Failed in \d+ seconds$`
+	)
+	cases := []struct {
+		base   string
+		creds  bool
+		status string
+		output string // what git says
+		logged string
+		reason string // of a 503
 	}{
-		{"http://127.0.0.1:1/", "Status: 503 Service Unavailable", `Failed to connect`},
-		{srv.URL + "/502/", "Status: 503 Service Unavailable", `returned error: 502$`},
-		{srv.URL + "/503/", "Status: 503 Service Unavailable", `returned error: 503$`},
-		{srv.URL + "/403/", "Status: 403 Forbidden", `returned error: 403$`},
-		{srv.URL + "/404/", "Status: 403 Forbidden", `not found$`},
-	} {
-		f.setInsteadOf(tc.base)
-		f.sink.reset()
-		r := f.request(authHeader, "TMP_PACK="+f.tmpPack())
-		if r.status() != tc.status || r.rc != 1 {
-			t.Errorf("%s: rc %d %q, want %q", tc.base, r.rc, r.status(), tc.status)
+		{"http://127.0.0.1:1/", true, "503 Service Unavailable", `Failed to connect`, stalled, "upstream fetch stalled or timed out"},
+		{srv.URL + "/502/", true, "503 Service Unavailable", `returned error: 502$`, stalled, "upstream fetch stalled or timed out"},
+		{srv.URL + "/503/", true, "503 Service Unavailable", `returned error: 503$`, stalled, "upstream fetch stalled or timed out"},
+		{srv.URL + "/418/", true, "503 Service Unavailable", `returned error: 418$`, failed, "upstream fetch failed"},
+		{srv.URL + "/418/", false, "503 Service Unavailable", `returned error: 418$`, failed, "upstream fetch failed"},
+		{srv.URL + "/garbage/", true, "503 Service Unavailable", `/info/refs not valid: is this a git repository\?$`, failed, "upstream fetch failed"},
+		{srv.URL + "/garbage/", false, "503 Service Unavailable", `/info/refs not valid: is this a git repository\?$`, failed, "upstream fetch failed"},
+		{srv.URL + "/401/", false, "401 Unauthorized", `^fatal: could not read Username for`, askAuth, ""},
+		{srv.URL + "/401/", true, "403 Forbidden", `^fatal: could not read Username for`, refused, ""},
+		{srv.URL + "/403/", false, "401 Unauthorized", `returned error: 403$`, askAuth, ""},
+		{srv.URL + "/403/", true, "403 Forbidden", `returned error: 403$`, refused, ""},
+		{srv.URL + "/404/", false, "401 Unauthorized", `^fatal: repository '.*/404/o/r.git/' not found$`, notFound, ""},
+		{srv.URL + "/404/", true, "404 Not Found", `^fatal: repository '.*/404/o/r.git/' not found$`, notFound, ""},
+	}
+
+	// The same answers for an update and for a clone.
+	for _, cold := range []bool{false, true} {
+		f := newFixture(t)
+		if !cold {
+			f.warm()
 		}
-		f.expectLogged(tc.logged)
-		unavailable := f.logged(`^Failed in \d+ seconds: upstream stalled or timed out \(rc=\d+\)$`) == 1
-		if want := tc.status != "Status: 403 Forbidden"; unavailable != want {
-			t.Errorf("%s: logged as unavailable %v, want %v", tc.base, unavailable, want)
-		}
-		// Any failed update cleans up, the auth path included.
-		if _, err := os.Stat(f.tmpPack()); !os.IsNotExist(err) {
-			t.Errorf("%s: partial pack left after a failed update: %v", tc.base, err)
+		for _, tc := range cases {
+			name := fmt.Sprintf("%s, credentials %v, cold %v", strings.TrimPrefix(tc.base, srv.URL), tc.creds, cold)
+			f.setInsteadOf(tc.base)
+			f.sink.reset()
+			env := []string{"TMP_PACK=" + f.tmpPack()}
+			if tc.creds {
+				env = append(env, authHeader)
+			}
+			r := f.request(env...)
+			if r.status() != "Status: "+tc.status || r.rc != 1 {
+				t.Errorf("%s: rc %d %q, want %q", name, r.rc, r.status(), tc.status)
+			}
+			if cold {
+				f.expectLogged(`^Starting cache git clone of 'https://github.com/o/r.git'$`)
+			} else {
+				f.expectLogged(`^Updating cache git of 'https://github.com/o/r.git'$`)
+			}
+			f.expectLogged(tc.output)
+			if f.logged(`^Failed in`) != 1 || f.logged(tc.logged) != 1 {
+				t.Errorf("%s: want one Failed line matching %q", name, tc.logged)
+			}
+			if tc.reason != "" {
+				want := "Status: 503 Service Unavailable\nRetry-After: 30\nContent-Type: text/plain\n\ngit cache unavailable: " + tc.reason + "\n"
+				if r.out != want {
+					t.Errorf("%s: got\n%s", name, r.out)
+				}
+				f.expectLogged(`^Responding 503 for 'https://github.com/o/r.git': ` + tc.reason + `$`)
+			} else {
+				if strings.Contains(r.out, "Retry-After") {
+					t.Errorf("%s: %s with Retry-After", name, tc.status)
+				}
+				if n := f.logged(`^Responding`); n != 0 {
+					t.Errorf("%s: %s logged as a 503 or 500", name, tc.status)
+				}
+			}
+			if tc.status == "404 Not Found" && r.out != "Status: 404 Not Found\nContent-Type: text/html\n\n<html><body>404 Not Found</body></html>\n" {
+				t.Errorf("%s: got\n%s", name, r.out)
+			}
+			// Any failed update cleans up, whatever the answer.
+			if _, err := os.Stat(f.tmpPack()); !os.IsNotExist(err) {
+				t.Errorf("%s: partial pack left after a failed update: %v", name, err)
+			}
+			if cold && isDir(f.mirror()) {
+				t.Errorf("%s: failed clone left the mirror", name)
+			}
 		}
 	}
 }
@@ -1619,16 +1724,47 @@ func TestSkipProbeKilledBySignal(t *testing.T) {
 	}
 }
 
+// expectBroken checks that a request is answered with a 500 for reason, with
+// or without credentials, and runs no upstream command.
+func (f *fixture) expectBroken(reason string) {
+	f.t.Helper()
+	want := "Status: 500 Internal Server Error\nContent-Type: text/plain\n\ngit cache broken: " + reason + "\n"
+	for _, env := range [][]string{nil, {authHeader}} {
+		f.sink.reset()
+		if r := f.request(env...); r.out != want || r.rc != 1 {
+			f.t.Errorf("credentials %v: rc %d\n%s", env, r.rc, r.out)
+		}
+		f.expectLogged(`^Responding 500 for 'https://github.com/o/r.git': ` + reason + `$`)
+		if n := f.logged(`^Failed in|^Responding 503`); n != 0 {
+			f.t.Errorf("credentials %v: logged as an upstream failure", env)
+		}
+	}
+	if n := f.count("updates") + f.count("probes"); n != 0 {
+		f.t.Errorf("%d upstream commands", n)
+	}
+}
+
 func TestNotAGitRepositoryRefused(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	if err := os.MkdirAll(f.mirror(), 0o777); err != nil {
 		t.Fatal(err)
 	}
-	if r := f.request(authHeader); r.status() != "Status: 403 Forbidden" {
-		t.Errorf("got %q, want 403", r.status())
-	}
+	f.expectBroken("cache path is not a git repository")
 	f.expectLogged(`^Cache path '` + regexp.QuoteMeta(f.mirror()) + `' is not a git repository, refusing to serve$`)
+}
+
+func TestMirrorConfigNotRepaired(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.warm()
+	f.git("-C", f.mirror(), "config", "--unset", "remote.origin.mirror")
+	// git config then fails to take its lock.
+	if err := os.WriteFile(filepath.Join(f.mirror(), "config.lock"), nil, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	f.expectBroken("mirror config could not be repaired")
+	f.expectLogged(`^Refusing to serve 'https://github.com/o/r.git': mirror config could not be repaired$`)
 }
 
 func TestMirrorConfigRepaired(t *testing.T) {
