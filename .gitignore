@@ -1,0 +1,16 @@
+# Built binaries
+/git-cache-handler
+/dist/
+
+# Test and coverage output
+*.test
+*.out
+coverage.*
+*.coverprofile
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
