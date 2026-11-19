@@ -1,0 +1,353 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+type result int
+
+const (
+	resultServe       result = iota // serve the request from the mirror
+	resultDenied                    // a 401 or 403 response has been written
+	resultUnavailable               // upstream unavailable, or the fetch was capped or killed
+)
+
+// operation clones or updates one mirror. It runs under the per-repo lock,
+// which also serializes the stamp file.
+type operation struct {
+	cfg     config
+	repo    repo
+	log     *syslogWriter
+	w       io.Writer
+	auth    string // the caller's Authorization header
+	arrival int64  // epoch ns at which the request arrived, before it queued for the lock
+	lock    *os.File
+}
+
+func (o *operation) run() result {
+	start := time.Now()
+	refsBefore := 0
+	var rc int
+	var out string
+	// Describes the wall-clock cap of the upstream command that ran, if it
+	// had one.
+	var capped string
+	// Set if that cap fired.
+	var timedOut bool
+	// Set once a fetch into the existing mirror has run under the lock.
+	fetched := false
+
+	if !isDir(o.repo.path) {
+		o.log.Printf("Starting cache git clone of '%s'", o.repo.url)
+		// No wall-clock cap: a cold mirror of a large repo can take over 10
+		// minutes.
+		fetchStart := time.Now().UnixNano()
+		out, rc, _ = o.upstream(0, 0, o.withLowSpeed("clone", "--quiet", "--mirror", o.repo.url, o.repo.path)...)
+		if rc == 0 {
+			o.markUpdated(fetchStart)
+		}
+	} else if o.gitRepo(nil, nil, "rev-parse", "--git-dir") != nil {
+		// Typically a clone that was killed part-way. Left alone deliberately:
+		// this path comes from the request URL, so reclaiming it automatically
+		// is not something to do unattended. Remove it by hand to let the
+		// clone restart.
+		o.log.Printf("Cache path '%s' is not a git repository, refusing to serve", o.repo.path)
+		rc = 1
+	} else if stamp, ok := o.updatedSinceArrival(); ok {
+		// Serving the cache is gated on upstream accepting the caller's
+		// credentials, so a skipped update still checks them. Upstream
+		// authenticates the info/refs GET, so the fetch asks for a glob that
+		// matches nothing rather than HEAD, which an empty repo lacks. Under
+		// protocol v2 ls-refs then sends only that prefix and gets no refs
+		// back, where ls-remote would list every ref of a large repository.
+		capped = fmt.Sprintf("credential check exceeded the %ds cap", int(o.cfg.probeTimeout/time.Second))
+		fetched = true
+		out, rc, timedOut = o.upstream(o.cfg.probeTimeout, o.cfg.probeKillAfter, o.withLowSpeed(o.inMirror(
+			"fetch", "--dry-run", "--quiet", "--no-tags", "--no-auto-gc", o.repo.url,
+			"refs/heads/gitproxy-probe-*:refs/gitproxy-probe/*")...)...)
+		if rc == 0 {
+			o.log.Printf("Skipped update of '%s': an update that started %d ms after this request arrived succeeded",
+				o.repo.url, (stamp-o.arrival)/1000000)
+			return resultServe
+		}
+	} else {
+		// A token persisted in the mirror config would shadow the one passed
+		// via env, so none may be left there.
+		_ = o.gitRepo(nil, nil, "config", "--local", "--unset-all", "http.extraheader")
+
+		rc = 0
+		for _, kv := range [][2]string{
+			{"remote.origin.url", o.repo.url},
+			{"remote.origin.fetch", "+refs/*:refs/*"},
+			{"remote.origin.mirror", "true"},
+		} {
+			if !o.ensureConfig(kv[0], kv[1]) {
+				rc = 1
+			}
+		}
+
+		refsBefore = o.countRefs()
+
+		if rc == 0 {
+			o.log.Printf("Updating cache git of '%s'", o.repo.url)
+			// A mirror without refs is typically a clone killed by SIGKILL,
+			// which skips git's cleanup. Its update is a cold fetch of the
+			// whole repo, so it is left uncapped like a clone; capped, it
+			// would die on every attempt.
+			var limit, killAfter time.Duration
+			if refsBefore > 0 {
+				capped = fmt.Sprintf("update exceeded the %ds cap", int(o.cfg.updateTimeout/time.Second))
+				limit, killAfter = o.cfg.updateTimeout, o.cfg.updateKillAfter
+			}
+			o.removePartialPacks("left by an earlier fetch")
+			fetched = true
+			// --prune: clone --mirror does not enable pruning, so without it
+			// every ref ever deleted upstream (merge-queue, bot and stale
+			// branches) piles up here forever and gets advertised to, and
+			// requested by, every clone.
+			fetchStart := time.Now().UnixNano()
+			out, rc, timedOut = o.upstream(limit, killAfter,
+				o.withLowSpeed(o.inMirror("remote", "update", "--prune")...)...)
+			if rc == 0 {
+				o.markUpdated(fetchStart)
+			}
+		} else {
+			o.log.Printf("Refusing to serve '%s': mirror config could not be repaired", o.repo.url)
+		}
+	}
+
+	secs := time.Now().Unix() - start.Unix()
+
+	if rc != 0 {
+		// A cap kill, a stall abort or a dropped connection mid-pack all
+		// leave a partial pack. A failed clone needs no cleanup: git removes
+		// its directory.
+		if fetched {
+			o.removePartialPacks("left by the failed fetch")
+		}
+		// Answered with 503: a 401/403 here would read as an auth problem.
+		// Decided by whether the deadline fired, not by rc: a command the OOM
+		// killer took down mid-cap ends with rcKilled too.
+		if timedOut {
+			o.log.Printf("Failed in %d seconds: %s (rc=%d)", secs, capped, rc)
+			return resultUnavailable
+		}
+		// Any other death by signal came from outside, e.g. the OOM killer.
+		if rc > 128 {
+			o.log.Printf("Failed in %d seconds: killed by signal %d (rc=%d)", secs, rc-128, rc)
+			return resultUnavailable
+		}
+		if upstreamUnavailable(out) {
+			o.log.Printf("Failed in %d seconds: upstream stalled or timed out (rc=%d)", secs, rc)
+			return resultUnavailable
+		}
+		if o.auth == "" {
+			writeUnauthorized(o.w)
+			o.log.Printf("Failed in %d seconds, Requesting WWW-Authenticate", secs)
+		} else {
+			writeForbidden(o.w)
+			o.log.Printf("Failed in %d seconds", secs)
+		}
+		return resultDenied
+	}
+
+	// Ref counts make a silently-frozen mirror greppable: a cache reporting
+	// the same count for weeks while upstream moves is otherwise invisible.
+	o.log.Printf("Succeeded in %d seconds, refs %d -> %d", secs, refsBefore, o.countRefs())
+	return resultServe
+}
+
+var unavailableRE = regexp.MustCompile(
+	`Operation too slow|Recv failure|Failed to connect|Could not resolve host` +
+		`|transfer closed|Transferred a partial file|early EOF|unexpected disconnect` +
+		`|curl 92|not closed cleanly|returned error: 5[0-9][0-9]`)
+
+// upstreamUnavailable reports whether the output of a failed upstream command
+// means upstream is unavailable rather than that it refused the credentials:
+// a stall abort, a connection that drops or closes mid-response (reset HTTP/2
+// streams included), an unreachable host or an upstream 5xx.
+func upstreamUnavailable(out string) bool {
+	return unavailableRE.MatchString(out)
+}
+
+// removePartialPacks deletes the tmp_pack_* files that fetches leave behind,
+// which git only removes in a gc two weeks later. It runs before an update,
+// for those of a fetch killed along with its handler (e.g. a clone killed by
+// SIGKILL), and after a failed fetch, for its own; why says which in the log.
+// Safe under the per-repo lock: git-http-backend's upload-pack, which serves
+// without the lock, never writes into the repo. `remote update` can start a
+// gc --auto that daemonizes and outlives the lock, though, and its
+// pack-objects renames a tmp_pack_* only when done, so they are left alone
+// while that gc runs.
+func (o *operation) removePartialPacks(why string) {
+	if pid, ok := o.gcRunning(); ok {
+		o.log.Printf("Skipped removing tmp_pack files: gc (pid %d) is running", pid)
+		return
+	}
+	dir := filepath.Join(o.repo.path, "objects", "pack")
+	entries, _ := os.ReadDir(dir)
+	n := 0
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "tmp_pack_") && os.Remove(filepath.Join(dir, e.Name())) == nil {
+			n++
+		}
+	}
+	if n > 0 {
+		o.log.Printf("Removed %d tmp_pack files %s", n, why)
+	}
+}
+
+// gcRunning returns the pid in the mirror's gc.pid ("<pid> <hostname>") if
+// that process is alive. A stale file whose pid was reused only means a
+// cleanup is skipped.
+func (o *operation) gcRunning() (int, bool) {
+	b, err := os.ReadFile(filepath.Join(o.repo.path, "gc.pid"))
+	if err != nil {
+		return 0, false
+	}
+	fields := strings.Fields(string(b))
+	if len(fields) == 0 {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(fields[0])
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, syscall.Kill(pid, 0) == nil
+}
+
+// updatedSinceArrival returns the stamp if an update that started after this
+// request arrived has succeeded: that fetch already reflects upstream as of
+// the arrival, so this request need not run its own. Nanosecond stamps and a
+// strict comparison mean a tie still updates.
+func (o *operation) updatedSinceArrival() (int64, bool) {
+	stamp, ok := readStamp(o.repo.stamp)
+	if !ok || stamp <= o.arrival {
+		return 0, false
+	}
+	// A stamp later than now means the clock stepped back since it was
+	// written, so it can't be trusted. The update this falls through to
+	// rewrites it.
+	if stamp > time.Now().UnixNano() {
+		o.log.Printf("Ignoring update stamp in the future (clock stepped back?)")
+		return 0, false
+	}
+	return stamp, true
+}
+
+func (o *operation) markUpdated(ns int64) {
+	if err := writeStamp(o.repo.stamp, ns); err != nil {
+		os.Stderr.WriteString("git-cache-handler: " + err.Error() + "\n")
+		o.log.Printf("Could not write %s", o.repo.stamp)
+	}
+}
+
+// ensureConfig sets a mirror config key that is missing or wrong. A mirror
+// that has lost its origin remote still answers `git remote update` with
+// success while fetching nothing, so it serves stale refs indefinitely and the
+// exit status alone never notices. Re-asserting the remote before every update
+// lets the state self-correct, and every repair is logged.
+func (o *operation) ensureConfig(key, want string) bool {
+	var buf bytes.Buffer
+	_ = o.gitRepo(&buf, nil, "config", "--local", "--get", key)
+	have := strings.TrimRight(buf.String(), "\n")
+	if have == want {
+		return true
+	}
+	shown := have
+	if shown == "" {
+		shown = "unset"
+	}
+	o.log.Printf("Repairing %s of '%s' (was '%s', now '%s')", key, o.repo.path, shown, want)
+	return o.gitRepo(os.Stderr, os.Stderr, "config", "--local", key, want) == nil
+}
+
+func (o *operation) countRefs() int {
+	var buf bytes.Buffer
+	_ = o.gitRepo(&buf, os.Stderr, "for-each-ref", "--format=%(refname)")
+	return bytes.Count(buf.Bytes(), []byte("\n"))
+}
+
+func (o *operation) withLowSpeed(args ...string) []string {
+	return append([]string{
+		"-c", "http.lowSpeedLimit=" + strconv.Itoa(o.cfg.lowSpeedLimit),
+		"-c", "http.lowSpeedTime=" + strconv.Itoa(o.cfg.lowSpeedTime),
+	}, args...)
+}
+
+// inMirror prefixes args with the options that run git in the mirror.
+func (o *operation) inMirror(args ...string) []string {
+	return append(o.mirrorOpts(), args...)
+}
+
+// Cache repos are owned by the web user, but git still refuses to operate in
+// a directory it considers "dubious" (uid change, a manual poke from another
+// account). These are disposable caches, so trust the path explicitly rather
+// than depending on a global safe.directory we don't manage.
+func (o *operation) mirrorOpts() []string {
+	return []string{"-c", "safe.directory=" + o.repo.path, "-C", o.repo.path}
+}
+
+// gitRepo runs a local git command in the mirror. Output not wanted is
+// discarded; nothing goes to stdout, which carries the CGI response.
+func (o *operation) gitRepo(stdout, stderr io.Writer, args ...string) error {
+	cmd := exec.Command("git", o.inMirror(args...)...)
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.ExtraFiles = o.inheritLock()
+	return cmd.Run()
+}
+
+// upstream runs a git command that talks to upstream with the caller's
+// credentials, under a cap unless limit is zero. Its combined output is logged
+// and returned for classifying a failure, with its exit status as a shell
+// reports it and whether the cap fired.
+func (o *operation) upstream(limit, killAfter time.Duration, args ...string) (string, int, bool) {
+	cmd := exec.Command("git", args...)
+	if o.auth != "" {
+		// Passes the caller's Authorization to GitHub without persisting it.
+		// Env is readable only by this uid, unlike argv (via /proc) or the
+		// repo config (on disk). For these commands this replaces the
+		// pack-limit GIT_CONFIG_* entries.
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_COUNT=1",
+			"GIT_CONFIG_KEY_0=http.extraHeader",
+			"GIT_CONFIG_VALUE_0=Authorization: "+o.auth)
+	}
+	var buf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &buf, &buf
+	cmd.ExtraFiles = o.inheritLock()
+
+	rc, timedOut, err := runCapped(cmd, limit, killAfter)
+	if err != nil {
+		buf.WriteString(err.Error())
+	}
+	out := strings.TrimRight(buf.String(), "\n")
+	if out != "" {
+		o.log.Lines(out)
+	}
+	return out, rc, timedOut
+}
+
+// inheritLock hands the lock to git, so a git process that outlives this one
+// still keeps other requests off the mirror.
+func (o *operation) inheritLock() []*os.File {
+	if o.lock == nil {
+		return nil
+	}
+	return []*os.File{o.lock}
+}
+
+func isDir(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
+}

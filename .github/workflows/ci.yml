@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (Go ${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The minimum version, from the go line in go.mod.
+          - name: go.mod
+            go-version-file: go.mod
+          - name: stable
+            go-version: stable
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go-version }}
+          go-version-file: ${{ matrix.go-version-file }}
+          # No dependencies, so nothing worth caching.
+          cache: false
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt -l reports unformatted files"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      # The end-to-end tests skip themselves when git, git-http-backend or
+      # /usr/bin/git is missing. Fail instead of passing on the unit tests
+      # alone.
+      - name: go test
+        run: |
+          set -o pipefail
+          go test -race -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/go-test.txt"
+          if grep -- '--- SKIP' "$RUNNER_TEMP/go-test.txt"; then
+            echo "::error::tests skipped; the runner is missing git, git-http-backend or /usr/bin/git"
+            exit 1
+          fi
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Tags, for git describe.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Build
+        run: |
+          version=$(git describe --tags --always --dirty)
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
+              -ldflags "-s -w -X main.version=$version" \
+              -o "dist/git-cache-handler-linux-$arch" ./cmd/git-cache-handler
+          done
+          ./dist/git-cache-handler-linux-amd64 -version
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: git-cache-handler
+          path: dist/
+          if-no-files-found: error
