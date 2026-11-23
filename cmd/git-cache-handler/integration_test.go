@@ -783,51 +783,80 @@ func TestEarlyProbeUnavailableKeepsWaiting(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
+	fileBase := "file://" + f.dir + "/up/"
+
 	// A check that fails in a way that means upstream is unavailable does not
-	// end the wait. Once the skip comes, its failure is answered as before.
+	// end the wait. The skip then checks again: it serves the request if
+	// upstream has recovered since, and otherwise answers the fresh failure
+	// like a failed update.
 	for _, tc := range []struct {
-		name   string
-		env    string
-		logged string
+		name      string
+		base      string
+		env       []string
+		recovered bool
+		logged    string
 	}{
-		{"cap", "HANG_PROBE=1", `^Failed in \d+ seconds: credential check exceeded the 1s cap \(rc=124\)$`},
-		{"cut", "", `^Failed in \d+ seconds: upstream stalled or timed out \(rc=\d+\)$`},
+		{"cap", fileBase, []string{"HANG_PROBE=1", authHeader}, false, `^Failed in \d+ seconds: credential check exceeded the 1s cap \(rc=124\)$`},
+		{"cut", srv.URL + "/", []string{authHeader}, false, `^Failed in \d+ seconds: upstream stalled or timed out \(rc=\d+\)$`},
+		{"cut then recovered", srv.URL + "/", []string{authHeader}, true, ""},
 	} {
-		if tc.name == "cut" {
-			f.setInsteadOf(srv.URL + "/")
-		}
+		f.setInsteadOf(tc.base)
 		f.sink.reset()
+		f.resetCounts()
 		release := f.holdLock()
-		var env []string
-		if tc.env != "" {
-			env = append(env, tc.env)
-		}
-		ch := f.requestAsync(append(env, authHeader)...)
+		ch := f.requestAsync(tc.env...)
 		time.Sleep(3 * time.Second)
 		select {
 		case r := <-ch:
 			t.Fatalf("%s: answered %q while the lock was held", tc.name, r.status())
 		default:
 		}
+		if tc.recovered {
+			f.setInsteadOf(fileBase)
+		}
 		if err := writeStamp(f.mirror()+".updated", time.Now().UnixNano()); err != nil {
 			t.Fatal(err)
 		}
+		released := time.Now()
 		release()
 		r := <-ch
-		if r.status() != "Status: 503 Service Unavailable" {
-			t.Errorf("%s: %q, want 503", tc.name, r.status())
-		}
-		f.expectLogged(tc.logged)
-		f.expectLogged(`^Responding 503 for 'https://github.com/o/r.git': upstream fetch stalled or timed out$`)
-		if tc.name == "cap" {
-			pidGone(t, filepath.Join(f.stubOut, "hang.pid"))
+		if tc.recovered {
+			if !r.served() {
+				t.Errorf("%s: rc %d %q, want served", tc.name, r.rc, r.status())
+			}
+			f.expectLogged(`^Skipped update of 'https://github.com/o/r.git': an update that started \d+ ms after this request arrived succeeded$`)
+			if n := f.logged(`^Failed|^Responding`); n != 0 {
+				t.Errorf("%s: logged a failure", tc.name)
+			}
 		} else {
+			if r.status() != "Status: 503 Service Unavailable" {
+				t.Errorf("%s: %q, want 503", tc.name, r.status())
+			}
+			f.expectLogged(tc.logged)
+			f.expectLogged(`^Responding 503 for 'https://github.com/o/r.git': upstream fetch stalled or timed out$`)
+			if n := f.logged(`^Skipped update`); n != 0 {
+				t.Errorf("%s: logged a skip", tc.name)
+			}
+		}
+		// The stub records no hung check, but the check from before the wait
+		// was capped long before the lock was let go.
+		if tc.name == "cap" {
+			if d := time.Since(released); d < time.Second {
+				t.Errorf("%s: answered %v after the lock was let go, before a fresh check could hit its cap", tc.name, d)
+			}
+		} else if n := f.count("probes"); n != 2 {
+			t.Errorf("%s: %d credential probes, want 2", tc.name, n)
+		}
+		switch tc.name {
+		case "cap":
+			pidGone(t, filepath.Join(f.stubOut, "hang.pid"))
+		case "cut":
 			f.expectLogged(`transfer closed with outstanding read data remaining$`)
 		}
+		if n := f.count("updates"); n != 0 {
+			t.Errorf("%s: %d updates", tc.name, n)
+		}
 		f.expectNoScratch()
-	}
-	if n := f.count("updates"); n != 0 {
-		t.Errorf("%d updates", n)
 	}
 }
 
@@ -1110,11 +1139,13 @@ func TestSkipProbeCapped(t *testing.T) {
 	f := newFixture(t, "-probe-timeout=2s")
 	f.warm()
 
+	// Capped twice: the check before the lock wait, then the fresh one on
+	// the skip.
 	r := f.requestAfterUpdate("HANG_PROBE=1", authHeader)
 	if r.status() != "Status: 503 Service Unavailable" {
 		t.Errorf("hung probe: %q, want 503", r.status())
 	}
-	if r.elapsed > 4*time.Second {
+	if r.elapsed > 6*time.Second {
 		t.Errorf("returned after %v", r.elapsed)
 	}
 	pidGone(t, filepath.Join(f.stubOut, "hang.pid"))

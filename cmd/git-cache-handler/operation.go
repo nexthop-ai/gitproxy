@@ -140,7 +140,9 @@ func (o *operation) skip(stamp int64, early *probeResult) result {
 	o.lock.Close()
 	var p probeResult
 	how := ""
-	if early != nil {
+	// Reuse only a check from before the wait that passed. A refusal was
+	// answered then, and any other failure may have passed by now.
+	if early != nil && early.rc == 0 {
 		p = *early
 		how = " (credentials checked before waiting for the lock)"
 	} else {

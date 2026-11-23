@@ -49,7 +49,7 @@ For `GET <proxy>/github.com/<org>/<repo>/info/refs` the handler:
      (recorded in `<mirror>.updated`): that update already covers this
      request, so the handler releases the lock and skips its own. It serves
      the request only if upstream accepts the client's credentials, using the
-     check from before the lock wait or, if it did not wait, running one now.
+     check from before the lock wait if it passed, or else running one now.
    * Otherwise: re-asserts the mirror's remote config, then runs
      `git remote update --prune`, capped at 120 s (SIGTERM, then SIGKILL 10 s
      later).
@@ -210,8 +210,8 @@ lines to look for:
 * `Succeeded in N seconds, refs A -> B`: a ref count that stays the same for
   weeks while upstream moves points at a frozen mirror.
 * `Skipped update of '<url>': an update that started N ms after this request arrived succeeded`,
-  with ` (credentials checked before waiting for the lock)` appended when the
-  credential check ran before the lock wait
+  with ` (credentials checked before waiting for the lock)` appended when it
+  reused a passing credential check from before the lock wait
 * `Refused before waiting for the lock of '<url>': upstream refused the credentials`,
   followed by the usual `Failed in N seconds` line
 * `Failed in N seconds, Requesting WWW-Authenticate` (401) and
