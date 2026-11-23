@@ -193,10 +193,12 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 	}
 	var early *probeResult
 	if !locked {
-		// Only a request that has to wait checks its credentials first, so one
-		// that never waits never pays for a check its update makes moot. The
-		// waiters queued behind an update check theirs in parallel, rather than
-		// one by one under the lock when they skip.
+		// Only a request that has to wait checks its credentials first. The
+		// waiters queued behind an update then check theirs in parallel,
+		// rather than one by one under the lock when they skip. The first
+		// waiter behind an update that was already fetching when it arrived
+		// runs its own update, which makes its check moot, so every contended
+		// burst costs one upstream round trip more than it needs.
 		if isDir(r.path) && op.gitRepo(nil, nil, "rev-parse", "--git-dir") == nil {
 			p := op.probe()
 			// The update would be refused the same way, so waiting gains nothing.
