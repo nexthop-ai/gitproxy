@@ -1152,6 +1152,72 @@ func TestSkipProbeCapped(t *testing.T) {
 	f.expectLogged(`^Failed in \d+ seconds: credential check exceeded the 2s cap \(rc=124\)$`)
 }
 
+// Without TMPDIR the credential check can't set up its scratch repo. That is
+// a local fault, not a refusal: the request waits, and the skip answers 503.
+func TestSkipProbeSetupFailed(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.warm()
+	if err := os.RemoveAll(f.tmp); err != nil {
+		t.Fatal(err)
+	}
+
+	r := f.requestAfterUpdate(authHeader)
+	if r.status() != "Status: 503 Service Unavailable" || r.rc != 1 {
+		t.Errorf("rc %d %q, want 503", r.rc, r.status())
+	}
+	if n := f.logged(`^Failed in 0 seconds: could not set up the credential check \(.*no such file or directory\)$`); n != 1 {
+		t.Errorf("%d setup failures logged, want 1; got:\n%s", n, strings.Join(f.sink.messages(), "\n"))
+	}
+	if n := f.logged(`^Refused before waiting|^Skipped update`); n != 0 {
+		t.Errorf("setup failure logged as a refusal or a skip")
+	}
+	if n := f.count("probes") + f.count("updates"); n != 0 {
+		t.Errorf("%d upstream commands", n)
+	}
+}
+
+// A check before the lock wait that can't set up its scratch repo does not
+// end the wait. The skip checks again, so the request is served if TMPDIR is
+// back by then.
+func TestEarlyProbeSetupFailedKeepsWaiting(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.warm()
+	if err := os.RemoveAll(f.tmp); err != nil {
+		t.Fatal(err)
+	}
+
+	release := f.holdLock()
+	defer release()
+	ch := f.requestAsync(authHeader)
+	time.Sleep(time.Second)
+	select {
+	case r := <-ch:
+		t.Fatalf("answered %q while the lock was held", r.status())
+	default:
+	}
+	if err := os.MkdirAll(f.tmp, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStamp(f.mirror()+".updated", time.Now().UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if r := <-ch; !r.served() {
+		t.Errorf("rc %d %q, want served", r.rc, r.status())
+	}
+	f.expectLogged(`^Skipped update of 'https://github.com/o/r.git': an update that started \d+ ms after this request arrived succeeded$`)
+	if n := f.logged(`^Refused before waiting|^Failed|^Responding`); n != 0 {
+		t.Errorf("logged a refusal or a failure")
+	}
+	if n := f.count("probes"); n != 1 {
+		t.Errorf("%d credential probes, want 1", n)
+	}
+	f.expectProbesInScratch()
+	f.expectNoScratch()
+}
+
 func TestStalledUpstreamAborted(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, "-low-speed-time=2")
