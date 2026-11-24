@@ -1226,9 +1226,11 @@ func TestSkipProbeSetupFailed(t *testing.T) {
 	}
 
 	r := f.requestAfterUpdate(authHeader)
-	if r.status() != "Status: 503 Service Unavailable" || r.rc != 1 {
-		t.Errorf("rc %d %q, want 503", r.rc, r.status())
+	want := "Status: 503 Service Unavailable\nRetry-After: 30\nContent-Type: text/plain\n\ngit cache unavailable: could not set up the credential check\n"
+	if r.out != want || r.rc != 1 {
+		t.Errorf("rc %d\n%s", r.rc, r.out)
 	}
+	f.expectLogged(`^Responding 503 for 'https://github.com/o/r.git': could not set up the credential check$`)
 	if n := f.logged(`^Failed in 0 seconds: could not set up the credential check \(.*no such file or directory\)$`); n != 1 {
 		t.Errorf("%d setup failures logged, want 1; got:\n%s", n, strings.Join(f.sink.messages(), "\n"))
 	}
