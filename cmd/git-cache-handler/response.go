@@ -5,7 +5,7 @@ import "io"
 // CGI responses. fcgiwrap turns the Status header into the HTTP status line.
 //
 // What a client may infer from the handler's status:
-//   - 503 with Retry-After: transient; retry after 30 s.
+//   - 503 with Retry-After: transient, or an internal error; retry after 30 s.
 //   - 500: the mirror is broken and needs an operator.
 //   - 401: send credentials.
 //   - 403: upstream refused the credentials.

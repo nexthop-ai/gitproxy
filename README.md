@@ -195,7 +195,8 @@ request to `git-http-backend`:
 
 * 503 with `Retry-After: 30`: transient (upstream stalled, unreachable or
   failing in a way not recognized, an update capped or killed, a long lock
-  wait). Retry later.
+  wait), or an internal error such as a failed lock or credential-check
+  setup. Retry later.
 * 500: the mirror is broken (the cache path is not a git repository, or its
   config could not be repaired) and needs an operator.
 * 401: send credentials. Also the answer to a request without credentials for
