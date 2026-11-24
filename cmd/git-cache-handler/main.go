@@ -175,7 +175,9 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 
 	// Taken before waiting for the lock: an update that starts after this
 	// moment is at least as fresh as one this request would run itself.
-	arrival := time.Now().UnixNano()
+	// The lock wait needs the monotonic clock; stamps are wall-clock ns.
+	arrivedAt := time.Now()
+	arrival := arrivedAt.UnixNano()
 
 	op := operation{
 		cfg:     cfg,
@@ -212,7 +214,7 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 		}
 		// Counted from arrival: the check comes out of the wait, so lockWait
 		// plus updateTimeout still bounds the request for nginx.
-		locked, err = lockWithTimeout(lock, cfg.lockWait-time.Since(time.Unix(0, arrival)))
+		locked, err = lockWithTimeout(lock, cfg.lockWait-time.Since(arrivedAt))
 		if err != nil {
 			failed(err)
 			return false
