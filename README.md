@@ -176,7 +176,7 @@ deployment uses. The flags exist for tests.
 | Lock wait | 300 s | `-lock-wait` |
 | Update cap (existing mirror) | 120 s | `-update-timeout` |
 | SIGKILL after the update cap | 10 s | `-update-kill-after` |
-| Credential check cap (skipped update) | 30 s, SIGKILL 5 s later | `-probe-timeout` |
+| Credential check cap | 30 s, SIGKILL 5 s later | `-probe-timeout` |
 | Stall abort | below 1000 bytes/s for 60 s | `-low-speed-time` (seconds) |
 | Syslog socket | `/dev/log` | `-syslog-socket` |
 | Pack limits for serving | `pack.threads=2`, `pack.windowMemory=64m` | none |

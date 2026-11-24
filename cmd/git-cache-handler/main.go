@@ -39,7 +39,7 @@ func defaultConfig() config {
 		// waiter queues behind it.
 		updateTimeout:   120 * time.Second,
 		updateKillAfter: 10 * time.Second,
-		// Cap on the credential check of a request that skips its own update.
+		// Cap on each upstream credential check.
 		probeTimeout:   30 * time.Second,
 		probeKillAfter: 5 * time.Second,
 		// Abort a transfer that falls below 1000 B/s for a full minute. A hung
@@ -92,7 +92,7 @@ func parseConfig(args []string) (config, error) {
 	fs.DurationVar(&cfg.lockWait, "lock-wait", cfg.lockWait, "how long to wait for the per-repo lock")
 	fs.DurationVar(&cfg.updateTimeout, "update-timeout", cfg.updateTimeout, "cap on updating an existing mirror")
 	fs.DurationVar(&cfg.updateKillAfter, "update-kill-after", cfg.updateKillAfter, "SIGKILL this long after SIGTERM at the update cap")
-	fs.DurationVar(&cfg.probeTimeout, "probe-timeout", cfg.probeTimeout, "cap on the credential check of a skipped update")
+	fs.DurationVar(&cfg.probeTimeout, "probe-timeout", cfg.probeTimeout, "cap on each upstream credential check")
 	fs.IntVar(&cfg.lowSpeedTime, "low-speed-time", cfg.lowSpeedTime, "http.lowSpeedTime for upstream transfers, in seconds")
 	fs.StringVar(&cfg.syslogSocket, "syslog-socket", cfg.syslogSocket, "local syslog socket")
 	fs.BoolVar(&cfg.showVersion, "version", false, "print the version and exit")
