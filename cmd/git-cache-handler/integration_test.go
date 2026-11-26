@@ -1298,9 +1298,11 @@ func TestProbeStartFailed(t *testing.T) {
 	const name = "HTTP_AUTHORIZATION="
 	auth := name + "Basic " + strings.Repeat("x", 32*os.Getpagesize()-len(name+"Basic ")-8)
 	r := f.requestAfterUpdate(auth)
-	if r.status() != "Status: 503 Service Unavailable" || r.rc != 1 {
-		t.Errorf("rc %d %q, want 503", r.rc, r.status())
+	want := "Status: 503 Service Unavailable\nRetry-After: 30\nContent-Type: text/plain\n\ngit cache unavailable: could not set up the credential check\n"
+	if r.out != want || r.rc != 1 {
+		t.Errorf("rc %d\n%s", r.rc, r.out)
 	}
+	f.expectLogged(`^Responding 503 for 'https://github.com/o/r.git': could not set up the credential check$`)
 	if n := f.logged(`^Failed in 0 seconds: could not set up the credential check \(start git: .*argument list too long\)$`); n != 1 {
 		t.Errorf("%d start failures logged, want 1; got:\n%s", n, strings.Join(f.sink.messages(), "\n"))
 	}
