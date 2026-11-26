@@ -1218,6 +1218,34 @@ func TestEarlyProbeSetupFailedKeepsWaiting(t *testing.T) {
 	f.expectNoScratch()
 }
 
+// A credential check whose fetch can't be started never asked upstream, so it
+// is not a refusal: the request waits, and the skip answers 503. Linux caps
+// each environment string at 32 pages, and the fetch passes the credentials
+// in a longer one than HTTP_AUTHORIZATION, so this header fits the handler
+// and its git init but not the fetch, whose start fails with E2BIG.
+func TestProbeStartFailed(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.warm()
+
+	const name = "HTTP_AUTHORIZATION="
+	auth := name + "Basic " + strings.Repeat("x", 32*os.Getpagesize()-len(name+"Basic ")-8)
+	r := f.requestAfterUpdate(auth)
+	if r.status() != "Status: 503 Service Unavailable" || r.rc != 1 {
+		t.Errorf("rc %d %q, want 503", r.rc, r.status())
+	}
+	if n := f.logged(`^Failed in 0 seconds: could not set up the credential check \(start git: .*argument list too long\)$`); n != 1 {
+		t.Errorf("%d start failures logged, want 1; got:\n%s", n, strings.Join(f.sink.messages(), "\n"))
+	}
+	if n := f.logged(`^Refused before waiting|^Skipped update`); n != 0 {
+		t.Errorf("start failure logged as a refusal or a skip")
+	}
+	if n := f.count("probes") + f.count("updates"); n != 0 {
+		t.Errorf("%d upstream commands", n)
+	}
+	f.expectNoScratch()
+}
+
 func TestStalledUpstreamAborted(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, "-low-speed-time=2")

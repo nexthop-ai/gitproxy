@@ -82,7 +82,9 @@ func (o *operation) probe() probeResult {
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	rc, timedOut, err := runCapped(cmd, o.cfg.probeTimeout, o.cfg.probeKillAfter)
 	if err != nil {
-		buf.WriteString(err.Error())
+		// git never ran, e.g. fork failed with EAGAIN: a local fault, not a
+		// refusal.
+		return probeResult{rc: rc, elapsed: time.Since(start), err: fmt.Errorf("start git: %v", err)}
 	}
 	return probeResult{
 		out:      strings.TrimRight(buf.String(), "\n"),
