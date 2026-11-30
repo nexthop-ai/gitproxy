@@ -203,8 +203,9 @@ dropped mid-pack, does not come from the handler.
 ## Logging
 
 The handler logs to syslog (`daemon.info`, tag `gitproxy`, with its pid), one
-message per line, along with the output of every upstream git command. The
-lines to look for:
+message per line, along with the output of every upstream git command but a
+passing credential check that the request's own update made moot. The lines
+to look for:
 
 * `Starting cache git clone of '<url>'` and `Updating cache git of '<url>'`
 * `Succeeded in N seconds, refs A -> B`: a ref count that stays the same for
@@ -214,6 +215,12 @@ lines to look for:
   reused a passing credential check from before the lock wait
 * `Refused before waiting for the lock of '<url>': upstream refused the credentials`,
   followed by the usual `Failed in N seconds` line
+* `Credential check before waiting for the lock of '<url>' failed: <reason>, waiting anyway`,
+  followed by the check's output, when that check failed other than by a
+  refusal. The reason is `credential check exceeded the 30s cap`,
+  `killed by signal N`, `upstream stalled or timed out` or
+  `could not set up the credential check (<error>)`. Not a failed request:
+  it still waits, then updates or checks again.
 * `Failed in N seconds, Requesting WWW-Authenticate` (401) and
   `Failed in N seconds` (403)
 * `Failed in N seconds: <reason> (rc=N)` for a 503, where the reason is

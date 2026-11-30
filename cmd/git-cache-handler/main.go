@@ -210,6 +210,13 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 				op.probeFailed(p)
 				return false
 			}
+			// Nothing else logs this check: an update makes it moot, and the
+			// skip runs a fresh one.
+			if p.rc != 0 {
+				log.Printf("Credential check before waiting for the lock of '%s' failed: %s, waiting anyway",
+					r.url, op.probeCause(p))
+				op.logProbe(p)
+			}
 			early = &p
 		}
 		// Counted from arrival: the check comes out of the wait, so lockWait

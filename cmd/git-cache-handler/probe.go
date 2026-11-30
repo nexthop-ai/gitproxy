@@ -40,11 +40,19 @@ func (o *operation) probeFailed(p probeResult) result {
 	return o.fail(p.secs(), p.rc, p.timedOut, p.out, o.probeCapped())
 }
 
-// logProbe logs the output of a credential check whose result is used.
+// logProbe logs the output of a credential check.
 func (o *operation) logProbe(p probeResult) {
 	if p.out != "" {
 		o.log.Lines(p.out)
 	}
+}
+
+// probeCause says why a credential check that upstream did not refuse failed.
+func (o *operation) probeCause(p probeResult) string {
+	if p.err != nil {
+		return fmt.Sprintf("could not set up the credential check (%v)", p.err)
+	}
+	return failureCause(p.rc, p.timedOut, p.out, o.probeCapped())
 }
 
 // probe checks that upstream accepts the caller's credentials, since serving

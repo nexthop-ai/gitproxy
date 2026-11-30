@@ -349,6 +349,21 @@ func (f *fixture) expectLogged(re string) {
 	}
 }
 
+// expectEarlyFailure checks that the request logged one failed credential
+// check from before the lock wait, for a cause matching the regular
+// expression.
+func (f *fixture) expectEarlyFailure(cause string) {
+	f.t.Helper()
+	if n := f.logged(`^Credential check before`); n != 1 {
+		f.t.Errorf("%d failed checks from before the lock wait logged, want 1; got:\n%s", n, strings.Join(f.sink.messages(), "\n"))
+	}
+	f.expectLogged(`^Credential check before waiting for the lock of 'https://github.com/o/r.git' failed: ` + cause + `, waiting anyway$`)
+	// Dashboards count lines like these as failed requests.
+	if n := f.logged(`(?i)^Credential check before.*responding 50[03]`); n != 0 {
+		f.t.Errorf("failed check from before the lock wait reads as a response")
+	}
+}
+
 func (f *fixture) warm() {
 	f.t.Helper()
 	if r := f.request(); !r.served() {
@@ -820,7 +835,14 @@ func TestEarlyProbeUnavailableKeepsWaiting(t *testing.T) {
 		released := time.Now()
 		release()
 		r := <-ch
+		early := `upstream stalled or timed out`
+		if tc.name == "cap" {
+			early = `credential check exceeded the 1s cap`
+		}
+		f.expectEarlyFailure(early)
 		if tc.recovered {
+			// Only the check from before the wait failed, so this is its output.
+			f.expectLogged(`transfer closed with outstanding read data remaining$`)
 			if !r.served() {
 				t.Errorf("%s: rc %d %q, want served", tc.name, r.rc, r.status())
 			}
@@ -862,9 +884,9 @@ func TestEarlyProbeUnavailableKeepsWaiting(t *testing.T) {
 
 func TestWaiterUpdatesDespiteFailedCheck(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct{ name, env string }{
-		{"hung", "HANG_PROBE=1"},
-		{"killed", "KILL_PROBE_AFTER=0"},
+	for _, tc := range []struct{ name, env, early string }{
+		{"hung", "HANG_PROBE=1", `credential check exceeded the 1s cap`},
+		{"killed", "KILL_PROBE_AFTER=0", `killed by signal 9`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -874,7 +896,8 @@ func TestWaiterUpdatesDespiteFailedCheck(t *testing.T) {
 
 			// A check that fails as if upstream were unavailable does not end
 			// the wait. The holder lets go without a successful update, so the
-			// waiter runs its own and ignores the check.
+			// waiter runs its own and ignores the check, which is logged only
+			// as failed.
 			release := f.holdLock()
 			ch := f.requestAsync(tc.env, authHeader)
 			time.Sleep(2 * time.Second)
@@ -893,8 +916,9 @@ func TestWaiterUpdatesDespiteFailedCheck(t *testing.T) {
 				t.Errorf("mirror at %s, upstream at %s", got, want)
 			}
 			f.expectLogged(`^Succeeded in \d+ seconds, refs 1 -> 1$`)
-			if n := f.logged(`^Skipped update|^Failed|killed by signal|cap`); n != 0 {
-				t.Errorf("the unused credential check was logged")
+			f.expectEarlyFailure(tc.early)
+			if n := f.logged(`^Skipped update|^Failed`); n != 0 {
+				t.Errorf("the unused credential check was logged as a skip or a failure")
 			}
 			if tc.name == "hung" {
 				pidGone(t, filepath.Join(f.stubOut, "hang.pid"))
@@ -949,6 +973,9 @@ func TestEarlyProbeLeavesMirrorAlone(t *testing.T) {
 		t.Fatalf("not served: rc %d\n%s", r.rc, r.out)
 	}
 	f.expectLogged(`\(credentials checked before waiting for the lock\)$`)
+	if n := f.logged(`^Credential check before`); n != 0 {
+		t.Errorf("passing check from before the lock wait logged as failed")
+	}
 	if n := f.count("probes"); n != 1 {
 		t.Errorf("%d credential probes, want 1", n)
 	}
@@ -1150,6 +1177,7 @@ func TestSkipProbeCapped(t *testing.T) {
 	}
 	pidGone(t, filepath.Join(f.stubOut, "hang.pid"))
 	f.expectLogged(`^Failed in \d+ seconds: credential check exceeded the 2s cap \(rc=124\)$`)
+	f.expectEarlyFailure(`credential check exceeded the 2s cap`)
 }
 
 // Without TMPDIR the credential check can't set up its scratch repo. That is
@@ -1172,6 +1200,7 @@ func TestSkipProbeSetupFailed(t *testing.T) {
 	if n := f.logged(`^Refused before waiting|^Skipped update`); n != 0 {
 		t.Errorf("setup failure logged as a refusal or a skip")
 	}
+	f.expectEarlyFailure(`could not set up the credential check \(.*no such file or directory\)`)
 	if n := f.count("probes") + f.count("updates"); n != 0 {
 		t.Errorf("%d upstream commands", n)
 	}
@@ -1211,6 +1240,7 @@ func TestEarlyProbeSetupFailedKeepsWaiting(t *testing.T) {
 	if n := f.logged(`^Refused before waiting|^Failed|^Responding`); n != 0 {
 		t.Errorf("logged a refusal or a failure")
 	}
+	f.expectEarlyFailure(`could not set up the credential check \(.*no such file or directory\)`)
 	if n := f.count("probes"); n != 1 {
 		t.Errorf("%d credential probes, want 1", n)
 	}
@@ -1240,6 +1270,7 @@ func TestProbeStartFailed(t *testing.T) {
 	if n := f.logged(`^Refused before waiting|^Skipped update`); n != 0 {
 		t.Errorf("start failure logged as a refusal or a skip")
 	}
+	f.expectEarlyFailure(`could not set up the credential check \(start git: .*argument list too long\)`)
 	if n := f.count("probes") + f.count("updates"); n != 0 {
 		t.Errorf("%d upstream commands", n)
 	}
@@ -1581,6 +1612,7 @@ func TestSkipProbeKilledBySignal(t *testing.T) {
 	if r.elapsed > 5*time.Second {
 		t.Errorf("returned after %v", r.elapsed)
 	}
+	f.expectEarlyFailure(`killed by signal 9`)
 	f.expectLogged(`^Failed in \d+ seconds: killed by signal 9 \(rc=137\)$`)
 	if n := f.logged(`cap|upstream stalled`); n != 0 {
 		t.Errorf("killed probe logged as a cap kill or stall")
