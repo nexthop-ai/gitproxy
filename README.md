@@ -64,8 +64,9 @@ For `GET <proxy>/github.com/<org>/<repo>/info/refs` the handler:
 4. If the clone, update or credential check failed, answers as described
    under [Responses](#responses): 401, 403 or 404 only when upstream's output
    says it refused the credentials or has no such repository, and 503
-   otherwise. A mirror that is not a git repository, or whose config cannot be
-   repaired, gets a 500.
+   otherwise. Upstream git runs with `LC_ALL=C`, so that its messages are in
+   English and can be classified. A mirror that is not a git repository, or
+   whose config cannot be repaired, gets a 500.
 5. Otherwise execs `git-http-backend`, which serves the request from the
    mirror.
 

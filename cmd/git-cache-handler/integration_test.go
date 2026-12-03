@@ -5,7 +5,7 @@ package main
 // git-http-backend and real flock. A stub `git` first on PATH can slow down
 // or hang `remote update` or the credential probe, can leave a partial pack
 // behind, can SIGKILL an update or a local git command in the mirror, and
-// records updates and credential probes.
+// records updates, credential probes and the environment of upstream commands.
 // The handler's TMPDIR, which holds the probes' scratch repos, is per fixture.
 
 import (
@@ -39,6 +39,9 @@ func TestMain(m *testing.M) {
 }
 
 const stubGit = `#!/bin/bash
+case " $* " in
+  *" clone "*|*" update "*|*" --dry-run "*) echo "${LC_ALL-unset} ${GIT_CONFIG_COUNT-unset} $*" >> "$STUB_OUT/upstream-env" ;;
+esac
 case "$*" in
   *" rev-parse --git-dir") [ -n "$KILL_REV_PARSE" ] && kill -KILL $$ ;;
   *" config --local --get "*) [ -n "$KILL_CONFIG_GET" ] && kill -KILL $$ ;;
@@ -470,6 +473,54 @@ func TestCloneThenUpdate(t *testing.T) {
 	}
 	if f.stamp() != s2 {
 		t.Errorf("failed update changed the stamp")
+	}
+}
+
+// TestUpstreamGitUntranslated checks that clone, update and credential check
+// run git in the C locale, whatever the handler's own locale, so that
+// classify sees git's English messages.
+func TestUpstreamGitUntranslated(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, gitConfigCount string
+		env                  []string
+	}{
+		// Without credentials git inherits the pack limits.
+		{"anonymous", "2", nil},
+		{"authenticated", "1", []string{authHeader}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			env := append([]string{"LC_ALL=de_DE.UTF-8", "LANGUAGE=de"}, tc.env...)
+			if r := f.request(env...); !r.served() {
+				t.Fatalf("clone not served: rc %d\n%s", r.rc, r.out)
+			}
+			f.commit("two")
+			if r := f.request(env...); !r.served() {
+				t.Fatalf("update not served: rc %d\n%s", r.rc, r.out)
+			}
+			if r := f.requestAfterUpdate(env...); !r.served() {
+				t.Fatalf("skip not served: rc %d\n%s", r.rc, r.out)
+			}
+			b, _ := os.ReadFile(filepath.Join(f.stubOut, "upstream-env"))
+			lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+			for i, cmd := range []string{" clone ", " remote update ", " fetch --dry-run "} {
+				if i >= len(lines) {
+					t.Errorf("no%sran", cmd)
+					continue
+				}
+				if !strings.Contains(lines[i], cmd) {
+					t.Errorf("upstream command %d is %q, want%s", i, lines[i], cmd)
+				}
+				if want := "C " + tc.gitConfigCount + " "; !strings.HasPrefix(lines[i], want) {
+					t.Errorf("upstream command %d run with LC_ALL and GIT_CONFIG_COUNT in %q, want prefix %q", i, lines[i], want)
+				}
+			}
+			if len(lines) != 3 {
+				t.Errorf("upstream commands:\n%s", b)
+			}
+		})
 	}
 }
 

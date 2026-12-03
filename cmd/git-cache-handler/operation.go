@@ -426,12 +426,15 @@ func (o *operation) upstream(limit, killAfter time.Duration, args ...string) (st
 
 func (o *operation) upstreamCmd(args ...string) *exec.Cmd {
 	cmd := exec.Command("git", args...)
+	// classify matches git's English messages, so they must not be
+	// translated. Appended last, this overrides an inherited LC_ALL.
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	if o.auth != "" {
 		// Passes the caller's Authorization to GitHub without persisting it.
 		// Env is readable only by this uid, unlike argv (via /proc) or the
 		// repo config (on disk). For these commands this replaces the
 		// pack-limit GIT_CONFIG_* entries.
-		cmd.Env = append(os.Environ(),
+		cmd.Env = append(cmd.Env,
 			"GIT_CONFIG_COUNT=1",
 			"GIT_CONFIG_KEY_0=http.extraHeader",
 			"GIT_CONFIG_VALUE_0=Authorization: "+o.auth)
