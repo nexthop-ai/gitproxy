@@ -208,7 +208,8 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 		// burst costs one upstream round trip more than it needs.
 		if isDir(r.path) && op.gitRepo(nil, nil, "rev-parse", "--git-dir") == nil {
 			p := op.probe()
-			// The update would be refused the same way, so waiting gains nothing.
+			// The update would most likely be answered the same way, so
+			// waiting gains nothing.
 			if why := op.refusal(p); why != "" {
 				log.Printf("Refused before waiting for the lock of '%s': %s", r.url, why)
 				op.logProbe(p)

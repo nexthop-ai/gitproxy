@@ -172,6 +172,31 @@ func TestClassify(t *testing.T) {
 	}
 }
 
+func TestOperationClassify(t *testing.T) {
+	const capped = "update exceeded the 120s cap"
+	for _, tc := range []struct {
+		name  string
+		auth  string
+		rc    int
+		out   string
+		want  verdict
+		cause string
+	}{
+		{"unrecognized, anonymous", "", 128, "fatal: protocol error: bad line length character: hell", verdictUnrecognized, "unrecognized upstream failure without credentials"},
+		{"unrecognized, authenticated", "Basic eDp5", 128, "fatal: protocol error: bad line length character: hell", verdictFailed, "upstream fetch failed"},
+		{"stall, anonymous", "", 128, "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 502", verdictStalled, "upstream stalled or timed out"},
+		{"signal, anonymous", "", rcKilled, "", verdictStalled, "killed by signal 9"},
+		{"refused, anonymous", "", 128, "fatal: could not read Username for 'https://github.com': No such device or address", verdictRefused, ""},
+		{"not found, anonymous", "", 128, "fatal: repository 'https://github.com/o/r/' not found", verdictNotFound, ""},
+	} {
+		o := &operation{auth: tc.auth}
+		v, cause := o.classify(tc.rc, false, tc.out, capped)
+		if v != tc.want || cause != tc.cause {
+			t.Errorf("%s: classify = %d %q, want %d %q", tc.name, v, cause, tc.want, tc.cause)
+		}
+	}
+}
+
 func TestResponses(t *testing.T) {
 	for _, tc := range []struct {
 		write func(*bytes.Buffer)

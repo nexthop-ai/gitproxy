@@ -169,15 +169,17 @@ func (o *operation) skip(stamp int64, early *probeResult) (result, string) {
 }
 
 // verdict is how a failed upstream command is answered. Only output that
-// positively says upstream turned the request down gets a 4xx, which clients
-// must not retry; anything else gets a 503 and Retry-After.
+// positively says upstream turned the request down gets a 403 or 404, which
+// clients must not retry; anything else gets a 503 and Retry-After, or a 401
+// without credentials.
 type verdict int
 
 const (
-	verdictStalled  verdict = iota // 503: capped, killed, or upstream unavailable
-	verdictNotFound                // 401 without credentials, 404 with
-	verdictRefused                 // 401 without credentials, 403 with
-	verdictFailed                  // 503: a failure not recognized
+	verdictStalled      verdict = iota // 503: capped, killed, or upstream unavailable
+	verdictNotFound                    // 401 without credentials, 404 with
+	verdictRefused                     // 401 without credentials, 403 with
+	verdictFailed                      // 503: a failure not recognized, with credentials
+	verdictUnrecognized                // 401: a failure not recognized, without credentials
 )
 
 // classify says how to answer an upstream command that ended with rc. For a
@@ -204,10 +206,24 @@ func classify(rc int, timedOut bool, out, capped string) (verdict, string) {
 	return verdictFailed, "upstream fetch failed"
 }
 
-// fail logs a failed upstream command and, if upstream turned the request
-// down, writes the 401, 403 or 404. For a 503 it returns the reason to give.
-func (o *operation) fail(secs int64, rc int, timedOut bool, out, capped string) (result, string) {
+// classify is the package's classify, except that a request without
+// credentials that failed in a way not recognized is asked for them: that
+// costs a client with stored credentials one round trip, while a 503 for a
+// message classify fails to match would lock anonymous clients out of
+// private repositories.
+func (o *operation) classify(rc int, timedOut bool, out, capped string) (verdict, string) {
 	v, cause := classify(rc, timedOut, out, capped)
+	if v == verdictFailed && o.auth == "" {
+		return verdictUnrecognized, "unrecognized upstream failure without credentials"
+	}
+	return v, cause
+}
+
+// fail logs a failed upstream command and, if upstream turned the request
+// down or a request without credentials failed in a way not recognized,
+// writes the 401, 403 or 404. For a 503 it returns the reason to give.
+func (o *operation) fail(secs int64, rc int, timedOut bool, out, capped string) (result, string) {
+	v, cause := o.classify(rc, timedOut, out, capped)
 	switch v {
 	case verdictStalled:
 		o.log.Printf("Failed in %d seconds: %s (rc=%d)", secs, cause, rc)
@@ -215,6 +231,10 @@ func (o *operation) fail(secs int64, rc int, timedOut bool, out, capped string) 
 	case verdictFailed:
 		o.log.Printf("Failed in %d seconds: %s (rc=%d)", secs, cause, rc)
 		return resultUnavailable, "upstream fetch failed"
+	case verdictUnrecognized:
+		writeUnauthorized(o.w)
+		o.log.Printf("Failed in %d seconds, Requesting WWW-Authenticate after an unrecognized upstream failure (rc=%d)", secs, rc)
+		return resultDenied, ""
 	}
 	// Without credentials, a 401 lets git retry with those it has stored.
 	switch {
