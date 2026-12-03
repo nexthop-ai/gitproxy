@@ -61,7 +61,11 @@ func (o *operation) run(early *probeResult) (result, string) {
 		if rc == 0 {
 			o.markUpdated(fetchStart)
 		}
-	} else if o.gitRepo(nil, nil, "rev-parse", "--git-dir") != nil {
+	} else if err := o.gitRepo(nil, nil, "rev-parse", "--git-dir"); err != nil && !exited(err) {
+		// Only rev-parse's own exit status says the path is not a repository.
+		// A failed start (fork's EAGAIN) or a signal (the OOM killer) does not.
+		return o.gitUnrun(err)
+	} else if err != nil {
 		// Typically a clone that was killed part-way. Left alone deliberately:
 		// this path comes from the request URL, so reclaiming it automatically
 		// is not something to do unattended. Remove it by hand to let the
@@ -81,7 +85,11 @@ func (o *operation) run(early *probeResult) (result, string) {
 			{"remote.origin.fetch", "+refs/*:refs/*"},
 			{"remote.origin.mirror", "true"},
 		} {
-			if !o.ensureConfig(kv[0], kv[1]) {
+			ok, err := o.ensureConfig(kv[0], kv[1])
+			if err != nil {
+				return o.gitUnrun(err)
+			}
+			if !ok {
 				rc = 1
 			}
 		}
@@ -328,19 +336,36 @@ func (o *operation) markUpdated(ns int64) {
 // success while fetching nothing, so it serves stale refs indefinitely and the
 // exit status alone never notices. Re-asserting the remote before every update
 // lets the state self-correct, and every repair is logged.
-func (o *operation) ensureConfig(key, want string) bool {
+//
+// It reports whether the key holds want. A non-nil error means git could not
+// be run, which says nothing about the config.
+func (o *operation) ensureConfig(key, want string) (bool, error) {
 	var buf bytes.Buffer
-	_ = o.gitRepo(&buf, nil, "config", "--local", "--get", key)
+	// An unset key exits 1, which the repair below handles.
+	if err := o.gitRepo(&buf, nil, "config", "--local", "--get", key); err != nil && !exited(err) {
+		return false, err
+	}
 	have := strings.TrimRight(buf.String(), "\n")
 	if have == want {
-		return true
+		return true, nil
 	}
 	shown := have
 	if shown == "" {
 		shown = "unset"
 	}
 	o.log.Printf("Repairing %s of '%s' (was '%s', now '%s')", key, o.repo.path, shown, want)
-	return o.gitRepo(os.Stderr, os.Stderr, "config", "--local", key, want) == nil
+	err := o.gitRepo(os.Stderr, os.Stderr, "config", "--local", key, want)
+	if err != nil && !exited(err) {
+		return false, err
+	}
+	return err == nil, nil
+}
+
+// gitUnrun answers a local git command in the mirror that failed to start or
+// was killed by a signal: a fault of the host, not of the mirror.
+func (o *operation) gitUnrun(err error) (result, string) {
+	o.log.Printf("Could not run git in '%s': %v", o.repo.path, err)
+	return resultUnavailable, "could not run git in the mirror"
 }
 
 func (o *operation) countRefs() int {

@@ -195,8 +195,9 @@ request to `git-http-backend`:
 
 * 503 with `Retry-After: 30`: transient (upstream stalled, unreachable or
   failing in a way not recognized, an update capped or killed, a long lock
-  wait), or an internal error such as a failed lock or credential-check
-  setup. Retry later.
+  wait), or an internal error such as a failed lock, a failed
+  credential-check setup or a local git command in the mirror that could not
+  run (failed to start or was killed). Retry later.
 * 500: the mirror is broken (the cache path is not a git repository, or its
   config could not be repaired) and needs an operator.
 * 401: send credentials. Also the answer to a request without credentials for
@@ -248,6 +249,9 @@ to look for:
   request clone again.
 * `Repairing <key> of '<path>' (was '<old>', now '<new>')`
 * `Refusing to serve '<url>': mirror config could not be repaired`
+* `Could not run git in '<path>': <error>`: a local git command in the mirror
+  failed to start or was killed by a signal, e.g. the OOM killer. Says
+  nothing about the mirror itself; the request gets a 503.
 * `Removed N tmp_pack files ...` and `Skipped removing tmp_pack files: gc (pid N) is running`
 
 Errors in the handler itself go to stderr as `git-cache-handler: ...`, which

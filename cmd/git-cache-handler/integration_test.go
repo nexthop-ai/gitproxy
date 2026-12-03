@@ -4,7 +4,8 @@ package main
 // re-executed) against a local bare upstream, with real git, real
 // git-http-backend and real flock. A stub `git` first on PATH can slow down
 // or hang `remote update` or the credential probe, can leave a partial pack
-// behind, can SIGKILL an update, and records updates and credential probes.
+// behind, can SIGKILL an update or a local git command in the mirror, and
+// records updates and credential probes.
 // The handler's TMPDIR, which holds the probes' scratch repos, is per fixture.
 
 import (
@@ -38,6 +39,11 @@ func TestMain(m *testing.M) {
 }
 
 const stubGit = `#!/bin/bash
+case "$*" in
+  *" rev-parse --git-dir") [ -n "$KILL_REV_PARSE" ] && kill -KILL $$ ;;
+  *" config --local --get "*) [ -n "$KILL_CONFIG_GET" ] && kill -KILL $$ ;;
+  *" config --local remote."*) [ -n "$KILL_CONFIG_SET" ] && kill -KILL $$ ;;
+esac
 for a in "$@"; do
   if [ "$a" = update ]; then
     [ -n "$TMP_PACK" ] && : > "$TMP_PACK"
@@ -1769,6 +1775,76 @@ func TestMirrorConfigNotRepaired(t *testing.T) {
 	}
 	f.expectBroken("mirror config could not be repaired")
 	f.expectLogged(`^Refusing to serve 'https://github.com/o/r.git': mirror config could not be repaired$`)
+}
+
+// expectGitUnrun checks that a request whose local git command in the mirror
+// was killed gets a 503 with Retry-After, not a 500, and runs no upstream
+// command.
+func (f *fixture) expectGitUnrun(env ...string) {
+	f.t.Helper()
+	want := "Status: 503 Service Unavailable\nRetry-After: 30\nContent-Type: text/plain\n\ngit cache unavailable: could not run git in the mirror\n"
+	if r := f.request(env...); r.out != want || r.rc != 1 {
+		f.t.Errorf("rc %d\n%s", r.rc, r.out)
+	}
+	f.expectLogged(`^Responding 503 for 'https://github.com/o/r.git': could not run git in the mirror$`)
+	if n := f.logged(`^Could not run git in '` + regexp.QuoteMeta(f.mirror()) + `': signal: killed$`); n != 1 {
+		f.t.Errorf("%d killed git commands logged, want 1; got:\n%s", n, strings.Join(f.sink.messages(), "\n"))
+	}
+	// Dashboards count lines like these as failed requests or refusals; the
+	// Responding 503 line already covers this one.
+	if n := f.logged(`^Failed in [0-9]+ seconds(:|$)|(?i)responding 50[03]`); n != 1 {
+		f.t.Errorf("%d lines read as a failed request, want 1", n)
+	}
+	if n := f.logged(`^Refus(ing|ed before waiting)|^Cache path|^Responding 500`); n != 0 {
+		f.t.Errorf("killed git command logged as a broken mirror or a refusal")
+	}
+	if n := f.count("updates") + f.count("probes"); n != 0 {
+		f.t.Errorf("%d upstream commands", n)
+	}
+}
+
+func TestRevParseKilled(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.warm()
+	before := snapshot(t, f.mirror())
+
+	f.expectGitUnrun("KILL_REV_PARSE=1", authHeader)
+	if after := snapshot(t, f.mirror()); after != before {
+		t.Errorf("mirror changed:\n%s\nwant:\n%s", after, before)
+	}
+	if r := f.request(); !r.served() {
+		t.Errorf("mirror not served afterwards: rc %d\n%s", r.rc, r.out)
+	}
+}
+
+func TestConfigGetKilled(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.warm()
+	f.git("-C", f.mirror(), "config", "--unset", "remote.origin.mirror")
+	config, err := os.ReadFile(filepath.Join(f.mirror(), "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f.expectGitUnrun("KILL_CONFIG_GET=1", authHeader)
+	if n := f.logged(`^Repairing`); n != 0 {
+		t.Errorf("repaired a key whose value git could not read")
+	}
+	if got, _ := os.ReadFile(filepath.Join(f.mirror(), "config")); !bytes.Equal(got, config) {
+		t.Errorf("config written:\n%s\nwant:\n%s", got, config)
+	}
+}
+
+func TestConfigSetKilled(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.warm()
+	f.git("-C", f.mirror(), "config", "--unset", "remote.origin.mirror")
+
+	f.expectGitUnrun("KILL_CONFIG_SET=1", authHeader)
+	f.expectLogged(`^Repairing remote.origin.mirror of '` + regexp.QuoteMeta(f.mirror()) + `' \(was 'unset', now 'true'\)$`)
 }
 
 func TestMirrorConfigRepaired(t *testing.T) {
