@@ -39,7 +39,7 @@ func defaultConfig() config {
 		// waiter queues behind it.
 		updateTimeout:   120 * time.Second,
 		updateKillAfter: 10 * time.Second,
-		// Cap on the credential check of a request that skips its own update.
+		// Cap on each upstream credential check.
 		probeTimeout:   30 * time.Second,
 		probeKillAfter: 5 * time.Second,
 		// Abort a transfer that falls below 1000 B/s for a full minute. A hung
@@ -92,7 +92,7 @@ func parseConfig(args []string) (config, error) {
 	fs.DurationVar(&cfg.lockWait, "lock-wait", cfg.lockWait, "how long to wait for the per-repo lock")
 	fs.DurationVar(&cfg.updateTimeout, "update-timeout", cfg.updateTimeout, "cap on updating an existing mirror")
 	fs.DurationVar(&cfg.updateKillAfter, "update-kill-after", cfg.updateKillAfter, "SIGKILL this long after SIGTERM at the update cap")
-	fs.DurationVar(&cfg.probeTimeout, "probe-timeout", cfg.probeTimeout, "cap on the credential check of a skipped update")
+	fs.DurationVar(&cfg.probeTimeout, "probe-timeout", cfg.probeTimeout, "cap on each upstream credential check")
 	fs.IntVar(&cfg.lowSpeedTime, "low-speed-time", cfg.lowSpeedTime, "http.lowSpeedTime for upstream transfers, in seconds")
 	fs.StringVar(&cfg.syslogSocket, "syslog-socket", cfg.syslogSocket, "local syslog socket")
 	fs.BoolVar(&cfg.showVersion, "version", false, "print the version and exit")
@@ -175,18 +175,9 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 
 	// Taken before waiting for the lock: an update that starts after this
 	// moment is at least as fresh as one this request would run itself.
-	arrival := time.Now().UnixNano()
-
-	locked, err := lockWithTimeout(lock, cfg.lockWait)
-	if err != nil {
-		failed(err)
-		return false
-	}
-	if !locked {
-		log.Printf("Failed to acquire lock for %s within %d seconds", r.lockFile, int(cfg.lockWait/time.Second))
-		unavailable("timed out waiting for another update of this repository")
-		return false
-	}
+	// The lock wait needs the monotonic clock; stamps are wall-clock ns.
+	arrivedAt := time.Now()
+	arrival := arrivedAt.UnixNano()
 
 	op := operation{
 		cfg:     cfg,
@@ -195,9 +186,55 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 		w:       w,
 		auth:    os.Getenv("HTTP_AUTHORIZATION"),
 		arrival: arrival,
-		lock:    lock,
 	}
-	res := op.run()
+
+	locked, err := tryLock(lock)
+	if err != nil {
+		failed(err)
+		return false
+	}
+	var early *probeResult
+	if !locked {
+		// Only a request that has to wait checks its credentials first. The
+		// waiters queued behind an update then check theirs in parallel,
+		// rather than one by one under the lock when they skip. The first
+		// waiter behind an update that was already fetching when it arrived
+		// runs its own update, which makes its check moot, so every contended
+		// burst costs one upstream round trip more than it needs.
+		if isDir(r.path) && op.gitRepo(nil, nil, "rev-parse", "--git-dir") == nil {
+			p := op.probe()
+			// The update would be refused the same way, so waiting gains nothing.
+			if op.refused(p) {
+				log.Printf("Refused before waiting for the lock of '%s': upstream refused the credentials", r.url)
+				op.logProbe(p)
+				op.probeFailed(p)
+				return false
+			}
+			// Nothing else logs this check: an update makes it moot, and the
+			// skip runs a fresh one.
+			if p.rc != 0 {
+				log.Printf("Credential check before waiting for the lock of '%s' failed: %s, waiting anyway",
+					r.url, op.probeCause(p))
+				op.logProbe(p)
+			}
+			early = &p
+		}
+		// Counted from arrival: the check comes out of the wait, so lockWait
+		// plus updateTimeout still bounds the request for nginx.
+		locked, err = lockWithTimeout(lock, cfg.lockWait-time.Since(arrivedAt))
+		if err != nil {
+			failed(err)
+			return false
+		}
+		if !locked {
+			log.Printf("Failed to acquire lock for %s within %d seconds", r.lockFile, int(cfg.lockWait/time.Second))
+			unavailable("timed out waiting for another update of this repository")
+			return false
+		}
+	}
+
+	op.lock = lock
+	res := op.run(early)
 	lock.Close()
 
 	switch res {

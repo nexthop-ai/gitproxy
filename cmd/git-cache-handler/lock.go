@@ -8,6 +8,15 @@ import (
 	"time"
 )
 
+// tryLock takes an exclusive flock(2) on f if it is free.
+func tryLock(f *os.File) (bool, error) {
+	err := flockRetry(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // lockWithTimeout takes an exclusive flock(2) on f, giving up after wait.
 //
 // The wait is a blocking flock in a goroutine rather than a LOCK_NB poll: the

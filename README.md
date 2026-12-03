@@ -33,8 +33,13 @@ For `GET <proxy>/github.com/<org>/<repo>/info/refs` the handler:
 
 1. Maps the path to the upstream URL `https://github.com/<org>/<repo>` and the
    mirror `<cache root>/github.com/<org>/<repo>`.
-2. Takes an exclusive `flock(2)` on `<mirror>.lock`, waiting up to 300 s
-   behind updates of the same repository. If the wait runs out it answers 503.
+2. Takes an exclusive `flock(2)` on `<mirror>.lock`. If another request holds
+   it and the mirror already exists as a git repository, the handler first checks the client's
+   credentials (see below) and answers 401 or 403 at once if upstream refuses
+   them; the update it would wait for would be refused the same way. Then it
+   waits for the lock, up to 300 s counted from the request's arrival. If the
+   wait runs out it answers 503. The requests queued behind one update thus
+   check their credentials in parallel rather than one by one under the lock.
 3. Brings the mirror up to date, passing the client's `Authorization` header
    to git through the environment (as `http.extraHeader`), never through argv
    or the mirror's config:
@@ -42,12 +47,16 @@ For `GET <proxy>/github.com/<org>/<repo>/info/refs` the handler:
      clone of a large repository can take many minutes.
    * An update that started after this request arrived has already succeeded
      (recorded in `<mirror>.updated`): that update already covers this
-     request, so the handler skips its own. It still checks the client's
-     credentials with a dry-run fetch of a ref pattern that matches nothing,
-     capped at 30 s.
+     request, so the handler releases the lock and skips its own. It serves
+     the request only if upstream accepts the client's credentials, using the
+     check from before the lock wait if it passed, or else running one now.
    * Otherwise: re-asserts the mirror's remote config, then runs
      `git remote update --prune`, capped at 120 s (SIGTERM, then SIGKILL 10 s
      later).
+
+   The credential check is a dry-run fetch of a ref pattern that matches
+   nothing, capped at 30 s. It runs in a throwaway empty repository under
+   `$TMPDIR` (`/tmp` under fcgiwrap), never in the mirror, so it needs no lock.
 
    Every upstream transfer aborts if it stays below 1000 bytes/s for 60 s, so
    a hung connection does not hold the lock.
@@ -167,7 +176,7 @@ deployment uses. The flags exist for tests.
 | Lock wait | 300 s | `-lock-wait` |
 | Update cap (existing mirror) | 120 s | `-update-timeout` |
 | SIGKILL after the update cap | 10 s | `-update-kill-after` |
-| Credential check cap (skipped update) | 30 s, SIGKILL 5 s later | `-probe-timeout` |
+| Credential check cap | 30 s, SIGKILL 5 s later | `-probe-timeout` |
 | Stall abort | below 1000 bytes/s for 60 s | `-low-speed-time` (seconds) |
 | Syslog socket | `/dev/log` | `-syslog-socket` |
 | Pack limits for serving | `pack.threads=2`, `pack.windowMemory=64m` | none |
@@ -194,18 +203,30 @@ dropped mid-pack, does not come from the handler.
 ## Logging
 
 The handler logs to syslog (`daemon.info`, tag `gitproxy`, with its pid), one
-message per line, along with the output of every upstream git command. The
-lines to look for:
+message per line, along with the output of every upstream git command but a
+passing credential check that the request's own update made moot. The lines
+to look for:
 
 * `Starting cache git clone of '<url>'` and `Updating cache git of '<url>'`
 * `Succeeded in N seconds, refs A -> B`: a ref count that stays the same for
   weeks while upstream moves points at a frozen mirror.
-* `Skipped update of '<url>': an update that started N ms after this request arrived succeeded`
+* `Skipped update of '<url>': an update that started N ms after this request arrived succeeded`,
+  with ` (credentials checked before waiting for the lock)` appended when it
+  reused a passing credential check from before the lock wait
+* `Refused before waiting for the lock of '<url>': upstream refused the credentials`,
+  followed by the usual `Failed in N seconds` line
+* `Credential check before waiting for the lock of '<url>' failed: <reason>, waiting anyway`,
+  followed by the check's output, when that check failed other than by a
+  refusal. The reason is `credential check exceeded the 30s cap`,
+  `killed by signal N`, `upstream stalled or timed out` or
+  `could not set up the credential check (<error>)`. Not a failed request:
+  it still waits, then updates or checks again.
 * `Failed in N seconds, Requesting WWW-Authenticate` (401) and
   `Failed in N seconds` (403)
 * `Failed in N seconds: <reason> (rc=N)` for a 503, where the reason is
   `update exceeded the 120s cap`, `credential check exceeded the 30s cap`,
-  `killed by signal N` or `upstream stalled or timed out`
+  `killed by signal N` or `upstream stalled or timed out`, and
+  `Failed in N seconds: could not set up the credential check (<error>)`
 * `Responding 503 for '<url>': <reason>`
 * `Failed to acquire lock for <lock file> within 300 seconds`
 * `Cache path '<path>' is not a git repository, refusing to serve`: typically
