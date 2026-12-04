@@ -35,8 +35,9 @@ For `GET <proxy>/github.com/<org>/<repo>/info/refs` the handler:
    mirror `<cache root>/github.com/<org>/<repo>`.
 2. Takes an exclusive `flock(2)` on `<mirror>.lock`. If another request holds
    it and the mirror already exists as a git repository, the handler first checks the client's
-   credentials (see below) and answers 401 or 403 at once if upstream refuses
-   them; the update it would wait for would be refused the same way. Then it
+   credentials (see below) and answers 401, 403 or 404 at once if upstream
+   refuses them or has no such repository for them; the update it would wait
+   for would be turned down the same way. Then it
    waits for the lock, up to 300 s counted from the request's arrival. If the
    wait runs out it answers 503. The requests queued behind one update thus
    check their credentials in parallel rather than one by one under the lock.
@@ -60,9 +61,11 @@ For `GET <proxy>/github.com/<org>/<repo>/info/refs` the handler:
 
    Every upstream transfer aborts if it stays below 1000 bytes/s for 60 s, so
    a hung connection does not hold the lock.
-4. If the clone, update or credential check failed, answers 503 when
-   upstream was unavailable or the command was capped or killed, and 401 or
-   403 otherwise.
+4. If the clone, update or credential check failed, answers as described
+   under [Responses](#responses): 401, 403 or 404 only when upstream's output
+   says it refused the credentials or has no such repository, and 503
+   otherwise. A mirror that is not a git repository, or whose config cannot be
+   repaired, gets a 500.
 5. Otherwise execs `git-http-backend`, which serves the request from the
    mirror.
 
@@ -190,15 +193,21 @@ mirror.
 For an `info/refs` request the handler answers with one of these, or hands the
 request to `git-http-backend`:
 
-* 503 with `Retry-After: 30`: the lock wait ran out, upstream stalled, was
-  unreachable or returned a 5xx, the update was capped or killed, or the
-  handler hit an internal error. Retry later.
-* 401 with `WWW-Authenticate`: the request had no `Authorization` header and
-  the update failed; git retries with stored credentials.
-* 403: the request had credentials and the update failed.
+* 503 with `Retry-After: 30`: transient (upstream stalled, unreachable or
+  failing in a way not recognized, an update capped or killed, a long lock
+  wait), or an internal error such as a failed lock, a failed
+  credential-check setup or a local git command in the mirror that could not
+  run (failed to start or was killed). Retry later.
+* 500: the mirror is broken (the cache path is not a git repository, or its
+  config could not be repaired) and needs an operator.
+* 401: send credentials. Also the answer to a request without credentials for
+  a repository upstream does not show, so git retries with stored ones.
+* 403: upstream refused the credentials.
+* 404: upstream has no such repository, or none these credentials can see.
 
-Anything else a client sees, such as nginx's 502 or 504 or a connection
-dropped mid-pack, does not come from the handler.
+Only upstream output that positively says it refused the credentials or has
+no such repository gets a 4xx. Anything else a client sees, such as nginx's
+502 or 504 or a connection dropped mid-pack, does not come from the handler.
 
 ## Logging
 
@@ -213,27 +222,36 @@ to look for:
 * `Skipped update of '<url>': an update that started N ms after this request arrived succeeded`,
   with ` (credentials checked before waiting for the lock)` appended when it
   reused a passing credential check from before the lock wait
-* `Refused before waiting for the lock of '<url>': upstream refused the credentials`,
+* `Refused before waiting for the lock of '<url>': <why>`, where why is
+  `upstream refused the credentials` or `repository not found upstream`,
   followed by the usual `Failed in N seconds` line
 * `Credential check before waiting for the lock of '<url>' failed: <reason>, waiting anyway`,
-  followed by the check's output, when that check failed other than by a
-  refusal. The reason is `credential check exceeded the 30s cap`,
-  `killed by signal N`, `upstream stalled or timed out` or
+  followed by the check's output, when that check failed without a refusal
+  or not-found. The reason is `credential check exceeded the 30s cap`,
+  `killed by signal N`, `upstream stalled or timed out`,
+  `upstream fetch failed` or
   `could not set up the credential check (<error>)`. Not a failed request:
   it still waits, then updates or checks again.
 * `Failed in N seconds, Requesting WWW-Authenticate` (401) and
-  `Failed in N seconds` (403)
+  `Failed in N seconds` (403) when upstream refused the credentials
+* `Failed in N seconds: repository not found upstream` (404, or 401 without
+  credentials)
 * `Failed in N seconds: <reason> (rc=N)` for a 503, where the reason is
   `update exceeded the 120s cap`, `credential check exceeded the 30s cap`,
-  `killed by signal N` or `upstream stalled or timed out`, and
+  `killed by signal N`, `upstream stalled or timed out` or
+  `upstream fetch failed`, and
   `Failed in N seconds: could not set up the credential check (<error>)`
-* `Responding 503 for '<url>': <reason>`
+* `Responding 503 for '<url>': <reason>` and
+  `Responding 500 for '<url>': <reason>`
 * `Failed to acquire lock for <lock file> within 300 seconds`
 * `Cache path '<path>' is not a git repository, refusing to serve`: typically
   a clone that was killed part-way. Remove the directory to let the next
   request clone again.
 * `Repairing <key> of '<path>' (was '<old>', now '<new>')`
 * `Refusing to serve '<url>': mirror config could not be repaired`
+* `Could not run git in '<path>': <error>`: a local git command in the mirror
+  failed to start or was killed by a signal, e.g. the OOM killer. Says
+  nothing about the mirror itself; the request gets a 503.
 * `Removed N tmp_pack files ...` and `Skipped removing tmp_pack files: gc (pid N) is running`
 
 Errors in the handler itself go to stderr as `git-cache-handler: ...`, which

@@ -73,3 +73,11 @@ func exitStatus(err error) int {
 	}
 	return 1
 }
+
+// exited reports whether err, from running a command, means the command ran
+// and exited with a status, rather than failing to start or being killed by a
+// signal.
+func exited(err error) bool {
+	var ee *exec.ExitError
+	return errors.As(err, &ee) && ee.Exited()
+}

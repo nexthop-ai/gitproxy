@@ -131,6 +131,47 @@ func TestUpstreamUnavailable(t *testing.T) {
 	}
 }
 
+func TestClassify(t *testing.T) {
+	const capped = "update exceeded the 120s cap"
+	for _, tc := range []struct {
+		name     string
+		rc       int
+		timedOut bool
+		out      string
+		want     verdict
+		cause    string
+	}{
+		{"cap", rcTimedOut, true, "", verdictStalled, capped},
+		{"cap, killed", rcKilled, true, "fatal: could not read Username for 'https://github.com': No such device or address", verdictStalled, capped},
+		{"signal", rcKilled, false, "", verdictStalled, "killed by signal 9"},
+		{"signal wins over a refusal", rcKilled, false, "fatal: Authentication failed for 'https://github.com/o/r/'", verdictStalled, "killed by signal 9"},
+		{"stall", 128, false, "fatal: unable to access 'https://github.com/o/r/': Operation too slow. Less than 1000 bytes/sec transferred the last 60 seconds", verdictStalled, "upstream stalled or timed out"},
+		{"5xx", 128, false, "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 502", verdictStalled, "upstream stalled or timed out"},
+		{"stall wins over a refusal", 128, false, "fatal: could not read Username for 'https://github.com': No such device or address\nerror: RPC failed; curl 56 Recv failure: Connection reset by peer", verdictStalled, "upstream stalled or timed out"},
+		{"stall wins over not found", 128, false, "fatal: repository 'https://github.com/o/r/' not found\nfatal: early EOF", verdictStalled, "upstream stalled or timed out"},
+		{"not found", 128, false, "remote: Repository not found.\nfatal: repository 'https://github.com/o/r/' not found", verdictNotFound, ""},
+		{"not found wins over a refusal", 128, false, "fatal: repository 'https://github.com/o/r/' not found\nfatal: Authentication failed for 'https://github.com/o/r/'", verdictNotFound, ""},
+		{"no credentials", 128, false, "fatal: could not read Username for 'https://github.com': No such device or address", verdictRefused, ""},
+		{"no password", 128, false, "fatal: could not read Password for 'https://x@github.com': No such device or address", verdictRefused, ""},
+		{"bad credentials", 128, false, "remote: Invalid username or token.\nfatal: Authentication failed for 'https://github.com/o/r/'", verdictRefused, ""},
+		{"401", 128, false, "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 401", verdictRefused, ""},
+		{"403", 128, false, "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 403", verdictRefused, ""},
+		{"403 on the pack request", 128, false, "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\nfatal: the remote end hung up unexpectedly", verdictRefused, ""},
+		{"HTTP/2 framing error", 128, false, "fatal: unable to access 'https://github.com/o/r.git/': Error in the HTTP2 framing layer", verdictFailed, "upstream fetch failed"},
+		{"404 as a plain error", 128, false, "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 404", verdictFailed, "upstream fetch failed"},
+		{"other 4xx", 128, false, "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 418", verdictFailed, "upstream fetch failed"},
+		{"bad ref advertisement", 128, false, "fatal: https://github.com/o/r/info/refs not valid: is this a git repository?", verdictFailed, "upstream fetch failed"},
+		{"protocol error", 128, false, "fatal: protocol error: bad line length character: hell", verdictFailed, "upstream fetch failed"},
+		{"not a repository", 128, false, "fatal: '/x/o/r.git' does not appear to be a git repository", verdictFailed, "upstream fetch failed"},
+		{"no output", 1, false, "", verdictFailed, "upstream fetch failed"},
+	} {
+		v, cause := classify(tc.rc, tc.timedOut, tc.out, capped)
+		if v != tc.want || cause != tc.cause {
+			t.Errorf("%s: classify = %d %q, want %d %q", tc.name, v, cause, tc.want, tc.cause)
+		}
+	}
+}
+
 func TestResponses(t *testing.T) {
 	for _, tc := range []struct {
 		write func(*bytes.Buffer)
@@ -140,6 +181,10 @@ func TestResponses(t *testing.T) {
 			"Status: 401 Unauthorized\nContent-Type: text/html\nWWW-Authenticate: Basic realm=\"Git\", charset=\"UTF-8\"\n\n<html><body>401 Unauthorized</body></html>\n"},
 		{func(b *bytes.Buffer) { writeForbidden(b) },
 			"Status: 403 Forbidden\nContent-Type: text/html\n\n<html><body>403 Forbidden</body></html>\n"},
+		{func(b *bytes.Buffer) { writeNotFound(b) },
+			"Status: 404 Not Found\nContent-Type: text/html\n\n<html><body>404 Not Found</body></html>\n"},
+		{func(b *bytes.Buffer) { writeInternalError(b, "cache path is not a git repository") },
+			"Status: 500 Internal Server Error\nContent-Type: text/plain\n\ngit cache broken: cache path is not a git repository\n"},
 		{func(b *bytes.Buffer) { writeUnavailable(b, "upstream fetch stalled or timed out") },
 			"Status: 503 Service Unavailable\nRetry-After: 30\nContent-Type: text/plain\n\ngit cache unavailable: upstream fetch stalled or timed out\n"},
 	} {

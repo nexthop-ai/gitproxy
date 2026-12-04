@@ -24,18 +24,28 @@ func (o *operation) probeCapped() string {
 	return fmt.Sprintf("credential check exceeded the %ds cap", int(o.cfg.probeTimeout/time.Second))
 }
 
-// refused reports whether upstream turned the credentials down, as opposed to
-// accepting them or being unavailable.
-func (o *operation) refused(p probeResult) bool {
-	return p.err == nil && p.rc != 0 && failureCause(p.rc, p.timedOut, p.out, o.probeCapped()) == ""
+// refusal says why upstream turned the request down: it refused the
+// credentials, or said the repository is not there for them. It returns ""
+// when the check passed or failed in any other way.
+func (o *operation) refusal(p probeResult) string {
+	if p.err != nil || p.rc == 0 {
+		return ""
+	}
+	switch v, _ := classify(p.rc, p.timedOut, p.out, o.probeCapped()); v {
+	case verdictRefused:
+		return "upstream refused the credentials"
+	case verdictNotFound:
+		return "repository not found upstream"
+	}
+	return ""
 }
 
 // probeFailed logs a failed credential check and answers it like a failed
 // update.
-func (o *operation) probeFailed(p probeResult) result {
+func (o *operation) probeFailed(p probeResult) (result, string) {
 	if p.err != nil {
 		o.log.Printf("Failed in %d seconds: could not set up the credential check (%v)", p.secs(), p.err)
-		return resultUnavailable
+		return resultUnavailable, "could not set up the credential check"
 	}
 	return o.fail(p.secs(), p.rc, p.timedOut, p.out, o.probeCapped())
 }
@@ -47,12 +57,14 @@ func (o *operation) logProbe(p probeResult) {
 	}
 }
 
-// probeCause says why a credential check that upstream did not refuse failed.
+// probeCause says why a credential check that upstream did not turn down
+// failed.
 func (o *operation) probeCause(p probeResult) string {
 	if p.err != nil {
 		return fmt.Sprintf("could not set up the credential check (%v)", p.err)
 	}
-	return failureCause(p.rc, p.timedOut, p.out, o.probeCapped())
+	_, cause := classify(p.rc, p.timedOut, p.out, o.probeCapped())
+	return cause
 }
 
 // probe checks that upstream accepts the caller's credentials, since serving
