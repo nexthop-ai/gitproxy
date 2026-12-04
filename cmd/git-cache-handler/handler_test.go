@@ -157,6 +157,12 @@ func TestClassify(t *testing.T) {
 		{"401", 128, false, "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 401", verdictRefused, ""},
 		{"403", 128, false, "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 403", verdictRefused, ""},
 		{"403 on the pack request", 128, false, "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\nfatal: the remote end hung up unexpectedly", verdictRefused, ""},
+		{"askpass", 128, false, askpassMarker, verdictRefused, ""},
+		{"askpass, reworded", 128, false, "error: whatever\n" + askpassMarker + "\nfatal: whatever", verdictRefused, ""},
+		{"askpass in a line", 128, false, "fatal: no " + askpassMarker, verdictFailed, "upstream fetch failed"},
+		{"cap wins over askpass", rcTimedOut, true, askpassMarker, verdictStalled, capped},
+		{"signal wins over askpass", rcKilled, false, askpassMarker, verdictStalled, "killed by signal 9"},
+		{"stall wins over askpass", 128, false, askpassMarker + "\nfatal: unable to access 'https://github.com/o/r/': Recv failure: Connection reset by peer", verdictStalled, "upstream stalled or timed out"},
 		{"HTTP/2 framing error", 128, false, "fatal: unable to access 'https://github.com/o/r.git/': Error in the HTTP2 framing layer", verdictFailed, "upstream fetch failed"},
 		{"404 as a plain error", 128, false, "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 404", verdictFailed, "upstream fetch failed"},
 		{"other 4xx", 128, false, "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 418", verdictFailed, "upstream fetch failed"},
@@ -166,31 +172,6 @@ func TestClassify(t *testing.T) {
 		{"no output", 1, false, "", verdictFailed, "upstream fetch failed"},
 	} {
 		v, cause := classify(tc.rc, tc.timedOut, tc.out, capped)
-		if v != tc.want || cause != tc.cause {
-			t.Errorf("%s: classify = %d %q, want %d %q", tc.name, v, cause, tc.want, tc.cause)
-		}
-	}
-}
-
-func TestOperationClassify(t *testing.T) {
-	const capped = "update exceeded the 120s cap"
-	for _, tc := range []struct {
-		name  string
-		auth  string
-		rc    int
-		out   string
-		want  verdict
-		cause string
-	}{
-		{"unrecognized, anonymous", "", 128, "fatal: protocol error: bad line length character: hell", verdictUnrecognized, "unrecognized upstream failure without credentials"},
-		{"unrecognized, authenticated", "Basic eDp5", 128, "fatal: protocol error: bad line length character: hell", verdictFailed, "upstream fetch failed"},
-		{"stall, anonymous", "", 128, "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 502", verdictStalled, "upstream stalled or timed out"},
-		{"signal, anonymous", "", rcKilled, "", verdictStalled, "killed by signal 9"},
-		{"refused, anonymous", "", 128, "fatal: could not read Username for 'https://github.com': No such device or address", verdictRefused, ""},
-		{"not found, anonymous", "", 128, "fatal: repository 'https://github.com/o/r/' not found", verdictNotFound, ""},
-	} {
-		o := &operation{auth: tc.auth}
-		v, cause := o.classify(tc.rc, false, tc.out, capped)
 		if v != tc.want || cause != tc.cause {
 			t.Errorf("%s: classify = %d %q, want %d %q", tc.name, v, cause, tc.want, tc.cause)
 		}

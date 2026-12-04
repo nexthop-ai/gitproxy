@@ -71,7 +71,18 @@ func versionString() string {
 // Search path for a CGI environment without PATH, as a shell would use.
 const defaultPath = "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin"
 
+// askpassEnv set in the environment runs the program as git's askpass.
+const askpassEnv = "GITPROXY_ASKPASS"
+
+// askpassMarker is the line askpass writes to stderr.
+const askpassMarker = "gitproxy: upstream asked for credentials"
+
 func main() {
+	// Only upstreamCmd sets askpassEnv: a CGI request can't, and
+	// git-http-backend never sees it.
+	if os.Getenv(askpassEnv) != "" {
+		os.Exit(askpass())
+	}
 	cfg, err := parseConfig(os.Args[1:])
 	if err != nil {
 		os.Exit(2)
@@ -81,6 +92,17 @@ func main() {
 		os.Exit(0)
 	}
 	os.Exit(run(cfg, os.Stdout))
+}
+
+// askpass runs as GIT_ASKPASS of the upstream git commands, which call it
+// when upstream answers 401 and git needs credentials. How git words that
+// failure differs between versions and settings, so the handler doubles as
+// askpass to have git report it with a line of the handler's own. git passes
+// askpass's stderr through to its own, where upstream() captures it. Nothing
+// on stdout, and the failure, make git give up without credentials.
+func askpass() int {
+	fmt.Fprintln(os.Stderr, askpassMarker)
+	return 1
 }
 
 // parseConfig applies flags to the defaults. fcgiwrap runs the program
@@ -208,8 +230,7 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 		// burst costs one upstream round trip more than it needs.
 		if isDir(r.path) && op.gitRepo(nil, nil, "rev-parse", "--git-dir") == nil {
 			p := op.probe()
-			// The update would most likely be answered the same way, so
-			// waiting gains nothing.
+			// The update would be refused the same way, so waiting gains nothing.
 			if why := op.refusal(p); why != "" {
 				log.Printf("Refused before waiting for the lock of '%s': %s", r.url, why)
 				op.logProbe(p)

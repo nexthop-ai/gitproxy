@@ -169,17 +169,15 @@ func (o *operation) skip(stamp int64, early *probeResult) (result, string) {
 }
 
 // verdict is how a failed upstream command is answered. Only output that
-// positively says upstream turned the request down gets a 403 or 404, which
-// clients must not retry; anything else gets a 503 and Retry-After, or a 401
-// without credentials.
+// positively says upstream turned the request down gets a 4xx, which clients
+// must not retry; anything else gets a 503 and Retry-After.
 type verdict int
 
 const (
-	verdictStalled      verdict = iota // 503: capped, killed, or upstream unavailable
-	verdictNotFound                    // 401 without credentials, 404 with
-	verdictRefused                     // 401 without credentials, 403 with
-	verdictFailed                      // 503: a failure not recognized, with credentials
-	verdictUnrecognized                // 401: a failure not recognized, without credentials
+	verdictStalled  verdict = iota // 503: capped, killed, or upstream unavailable
+	verdictNotFound                // 401 without credentials, 404 with
+	verdictRefused                 // 401 without credentials, 403 with
+	verdictFailed                  // 503: a failure not recognized
 )
 
 // classify says how to answer an upstream command that ended with rc. For a
@@ -200,30 +198,16 @@ func classify(rc int, timedOut bool, out, capped string) (verdict, string) {
 	if notFoundRE.MatchString(out) {
 		return verdictNotFound, ""
 	}
-	if refusedRE.MatchString(out) {
+	if askpassRE.MatchString(out) || refusedRE.MatchString(out) {
 		return verdictRefused, ""
 	}
 	return verdictFailed, "upstream fetch failed"
 }
 
-// classify is the package's classify, except that a request without
-// credentials that failed in a way not recognized is asked for them: that
-// costs a client with stored credentials one round trip, while a 503 for a
-// message classify fails to match would lock anonymous clients out of
-// private repositories.
-func (o *operation) classify(rc int, timedOut bool, out, capped string) (verdict, string) {
-	v, cause := classify(rc, timedOut, out, capped)
-	if v == verdictFailed && o.auth == "" {
-		return verdictUnrecognized, "unrecognized upstream failure without credentials"
-	}
-	return v, cause
-}
-
 // fail logs a failed upstream command and, if upstream turned the request
-// down or a request without credentials failed in a way not recognized,
-// writes the 401, 403 or 404. For a 503 it returns the reason to give.
+// down, writes the 401, 403 or 404. For a 503 it returns the reason to give.
 func (o *operation) fail(secs int64, rc int, timedOut bool, out, capped string) (result, string) {
-	v, cause := o.classify(rc, timedOut, out, capped)
+	v, cause := classify(rc, timedOut, out, capped)
 	switch v {
 	case verdictStalled:
 		o.log.Printf("Failed in %d seconds: %s (rc=%d)", secs, cause, rc)
@@ -231,10 +215,6 @@ func (o *operation) fail(secs int64, rc int, timedOut bool, out, capped string) 
 	case verdictFailed:
 		o.log.Printf("Failed in %d seconds: %s (rc=%d)", secs, cause, rc)
 		return resultUnavailable, "upstream fetch failed"
-	case verdictUnrecognized:
-		writeUnauthorized(o.w)
-		o.log.Printf("Failed in %d seconds, Requesting WWW-Authenticate after an unrecognized upstream failure (rc=%d)", secs, rc)
-		return resultDenied, ""
 	}
 	// Without credentials, a 401 lets git retry with those it has stored.
 	switch {
@@ -270,6 +250,10 @@ var notFoundRE = regexp.MustCompile(`fatal: repository '[^']*' not found`)
 var refusedRE = regexp.MustCompile(
 	`could not read Username|could not read Password|Authentication failed for` +
 		`|The requested URL returned error: 40[13]`)
+
+// The line askpass writes to git's stderr: upstream answered 401 and git
+// asked for credentials, whatever git's own message says about it.
+var askpassRE = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(askpassMarker) + `$`)
 
 // upstreamUnavailable reports whether the output of a failed upstream command
 // means upstream is unavailable rather than that it refused the credentials:
@@ -449,6 +433,13 @@ func (o *operation) upstreamCmd(args ...string) *exec.Cmd {
 	// classify matches git's English messages, so they must not be
 	// translated. Appended last, this overrides an inherited LC_ALL.
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	// git runs this program as askpass when upstream asks for credentials,
+	// so askpassMarker in the output says so. Without a path to it, git still
+	// fails, in words refusedRE may match.
+	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", askpassEnv+"=1")
+	if self, err := os.Executable(); err == nil {
+		cmd.Env = append(cmd.Env, "GIT_ASKPASS="+self)
+	}
 	if o.auth != "" {
 		// Passes the caller's Authorization to GitHub without persisting it.
 		// Env is readable only by this uid, unlike argv (via /proc) or the

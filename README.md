@@ -36,9 +36,8 @@ For `GET <proxy>/github.com/<org>/<repo>/info/refs` the handler:
 2. Takes an exclusive `flock(2)` on `<mirror>.lock`. If another request holds
    it and the mirror already exists as a git repository, the handler first checks the client's
    credentials (see below) and answers 401, 403 or 404 at once if upstream
-   refuses them or has no such repository for them, or answers 401 if a
-   request without credentials fails in a way not recognized; the update it
-   would wait for would most likely be answered the same way. Then it
+   refuses them or has no such repository for them; the update it would wait
+   for would be turned down the same way. Then it
    waits for the lock, up to 300 s counted from the request's arrival. If the
    wait runs out it answers 503. The requests queued behind one update thus
    check their credentials in parallel rather than one by one under the lock.
@@ -63,13 +62,15 @@ For `GET <proxy>/github.com/<org>/<repo>/info/refs` the handler:
    Every upstream transfer aborts if it stays below 1000 bytes/s for 60 s, so
    a hung connection does not hold the lock.
 4. If the clone, update or credential check failed, answers as described
-   under [Responses](#responses): 401, 403 or 404 when upstream's output
-   says it refused the credentials or has no such repository, 503 when it
-   says upstream is unavailable or the command was capped or killed, and for
-   any other failure 401 without credentials and 503 with them. Upstream git
-   runs with `LC_ALL=C`, so that its messages are in English and can be
-   classified. A mirror that is not a git repository, or whose config cannot
-   be repaired, gets a 500.
+   under [Responses](#responses): 401, 403 or 404 only when upstream's output
+   says it refused the credentials or has no such repository, and 503
+   otherwise. Upstream git runs with `LC_ALL=C`, so that its messages are in
+   English and can be classified, and with the handler itself as
+   `GIT_ASKPASS`. When upstream answers 401 and git asks for credentials, the
+   handler gives it none and writes `gitproxy: upstream asked for credentials`
+   to git's output, so a credential request is recognized whatever git's
+   wording. A mirror that is not a git repository, or whose config cannot be
+   repaired, gets a 500.
 5. Otherwise execs `git-http-backend`, which serves the request from the
    mirror.
 
@@ -197,24 +198,21 @@ mirror.
 For an `info/refs` request the handler answers with one of these, or hands the
 request to `git-http-backend`:
 
-* 503 with `Retry-After: 30`: transient (upstream stalled, unreachable or,
-  for a request with credentials, failing in a way not recognized, an update
-  capped or killed, a long lock wait), or an internal error such as a failed
-  lock, a failed credential-check setup or a local git command in the mirror
-  that could not run (failed to start or was killed). Retry later.
+* 503 with `Retry-After: 30`: transient (upstream stalled, unreachable or
+  failing in a way not recognized, an update capped or killed, a long lock
+  wait), or an internal error such as a failed lock, a failed
+  credential-check setup or a local git command in the mirror that could not
+  run (failed to start or was killed). Retry later.
 * 500: the mirror is broken (the cache path is not a git repository, or its
   config could not be repaired) and needs an operator.
 * 401: send credentials. Also the answer to a request without credentials for
-  a repository upstream does not show, or whose upstream failure was not
-  recognized, so git retries with stored ones. If upstream really is failing,
-  the retry gets the 503.
+  a repository upstream does not show, so git retries with stored ones.
 * 403: upstream refused the credentials.
 * 404: upstream has no such repository, or none these credentials can see.
 
-With credentials, only upstream output that positively says it refused them
-or has no such repository gets a 4xx. Anything else a client sees, such as
-nginx's 502 or 504 or a connection dropped mid-pack, does not come from the
-handler.
+Only upstream output that positively says it refused the credentials or has
+no such repository gets a 4xx. Anything else a client sees, such as nginx's
+502 or 504 or a connection dropped mid-pack, does not come from the handler.
 
 ## Logging
 
@@ -230,20 +228,19 @@ to look for:
   with ` (credentials checked before waiting for the lock)` appended when it
   reused a passing credential check from before the lock wait
 * `Refused before waiting for the lock of '<url>': <why>`, where why is
-  `upstream refused the credentials`, `repository not found upstream` or
-  `unrecognized upstream failure without credentials`, followed by the usual
-  `Failed in N seconds` line
+  `upstream refused the credentials` or `repository not found upstream`,
+  followed by the usual `Failed in N seconds` line
 * `Credential check before waiting for the lock of '<url>' failed: <reason>, waiting anyway`,
   followed by the check's output, when that check failed without a refusal
   or not-found. The reason is `credential check exceeded the 30s cap`,
   `killed by signal N`, `upstream stalled or timed out`,
-  `upstream fetch failed` (with credentials) or
+  `upstream fetch failed` or
   `could not set up the credential check (<error>)`. Not a failed request:
   it still waits, then updates or checks again.
+* `gitproxy: upstream asked for credentials`, in the output of an upstream git
+  command: upstream answered 401 and git asked for credentials
 * `Failed in N seconds, Requesting WWW-Authenticate` (401) and
   `Failed in N seconds` (403) when upstream refused the credentials
-* `Failed in N seconds, Requesting WWW-Authenticate after an unrecognized upstream failure (rc=N)`
-  (401) when a request without credentials failed in a way not recognized
 * `Failed in N seconds: repository not found upstream` (404, or 401 without
   credentials)
 * `Failed in N seconds: <reason> (rc=N)` for a 503, where the reason is
