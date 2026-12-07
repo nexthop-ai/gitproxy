@@ -31,6 +31,40 @@ step() {
 	echo "=== $*"
 }
 
+# readme_location sets LOCATION to the location block for git in README.md's
+# nginx example, with the two settings that must differ here: the location is
+# restricted to github.com, as the README suggests, and fastcgi_pass uses
+# Debian's fcgiwrap socket. The block has no nested braces, so it ends at the
+# first line holding only "}".
+readme_location() {
+	local readme block
+	readme="$(dirname "$0")/../../README.md"
+	[ -r "$readme" ] || fail "cannot read $readme"
+	block=$(awk '
+		/^```nginx$/ { fence = 1; next }
+		fence && /^```$/ { exit }
+		fence && !inblock && /^[[:space:]]*location ~ .*info\/refs.*\{[[:space:]]*$/ { inblock = 1 }
+		inblock { print }
+		inblock && /^[[:space:]]*}[[:space:]]*$/ { exit }
+	' "$readme" | sed \
+		-e '1s#^\([[:space:]]*\)location ~ .*{[[:space:]]*$#\1location ~ ^/github\\.com/[^/]+/[^/]+/(?:info/refs|git-upload-pack)$ {#' \
+		-e 's#fastcgi_pass unix:[^;]*;#fastcgi_pass unix:/var/run/fcgiwrap.socket;#')
+
+	[ -n "$block" ] || fail "found no git location block in $readme's nginx example"
+	local want
+	for want in \
+		'location ~ ^/github\.com/[^/]+/[^/]+/(?:info/refs|git-upload-pack)$ {' \
+		'fastcgi_pass unix:/var/run/fcgiwrap.socket;' \
+		"fastcgi_param SCRIPT_FILENAME $HANDLER;" \
+		"fastcgi_param HTTP_AUTHORIZATION \$http_authorization;"; do
+		grep -qF -- "$want" <<<"$block" ||
+			fail "the location block from $readme's nginx example lacks '$want'"
+	done
+	[ "$(tail -n 1 <<<"$block" | tr -d '[:space:]')" = "}" ] ||
+		fail "the location block from $readme's nginx example does not end in '}'"
+	LOCATION=$block
+}
+
 setup() {
 	local binary=$1 i
 
@@ -45,10 +79,13 @@ ExecStart=
 ExecStart=/usr/sbin/fcgiwrap -f -c $FCGI_CHILDREN
 EOF
 
-	# The README's example, on plain HTTP and restricted to github.com.
-	sudo tee /etc/nginx/sites-available/gitproxy >/dev/null <<'EOF'
+	# The README's git location, in a server of the job's own on plain HTTP.
+	local conf
+	readme_location
+	conf=$(
+		cat <<EOF
 server {
-    listen 127.0.0.1:8080;
+    listen 127.0.0.1:$PORT;
     server_name _;
 
     # Health check.
@@ -56,25 +93,14 @@ server {
         return 200;
     }
 
-    location ~ ^/github\.com/[^/]+/[^/]+/(?:info/refs|git-upload-pack)$ {
-        fastcgi_read_timeout 500;
-        fastcgi_send_timeout 500;
-        client_max_body_size 64m;
-
-        fastcgi_buffers 32 256k;
-        fastcgi_buffer_size 512k;
-
-        fastcgi_pass unix:/var/run/fcgiwrap.socket;
-        include fastcgi_params;
-        fastcgi_param HTTP_AUTHORIZATION $http_authorization;
-        fastcgi_param SCRIPT_FILENAME /var/www/git-proxy/git-cache-handler;
-        fastcgi_param PATH_INFO $uri;
-        fastcgi_param REQUEST_METHOD $request_method;
-        fastcgi_param QUERY_STRING $query_string;
-        fastcgi_intercept_errors on;
-    }
+$LOCATION
 }
 EOF
+	)
+	echo "--- /etc/nginx/sites-available/gitproxy"
+	printf '%s\n' "$conf"
+	echo "---"
+	printf '%s\n' "$conf" | sudo tee /etc/nginx/sites-available/gitproxy >/dev/null
 	sudo rm -f /etc/nginx/sites-enabled/default
 	sudo ln -sf /etc/nginx/sites-available/gitproxy /etc/nginx/sites-enabled/gitproxy
 	sudo nginx -t
