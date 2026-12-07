@@ -388,25 +388,51 @@ run_test() {
 	[ "$(git -C "$clone" rev-parse --is-shallow-repository)" = false ] || fail "fetch: the clone is still shallow"
 	expect_upstream "fetch" "$clone" fetch "$WORK/s4.before" "$WORK/s4.after"
 
+	# Follows the repository's visibility: GitHub asks an anonymous request for
+	# credentials if the repository is private or internal, and serves it if
+	# it is public. The proxy must answer the same way.
 	step "5. Anonymous requests"
+	local github_status
+	github_status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -A git/e2e \
+		"$UPSTREAM/info/refs?service=git-upload-pack" || true)
 	mark_log
-	n=$(http_status "$WORK/anon.headers")
-	[ "$n" = 401 ] || fail "anonymous info/refs: expected 401, got $n"
-	grep -qiE '^www-authenticate: *basic' "$WORK/anon.headers" ||
-		fail "anonymous info/refs: 401 without WWW-Authenticate: Basic"
-	expect_log 1 "gitproxy: upstream asked for credentials$" "anonymous info/refs"
-	expect_log 1 "Failed in [0-9]+ seconds, Requesting WWW-Authenticate$" "anonymous info/refs"
-	rc=0
-	timeout 120 git clone --quiet "$PROXY" "$WORK/anon" >"$WORK/anon.out" 2>&1 || rc=$?
-	cat "$WORK/anon.out"
-	[ "$rc" -ne 0 ] || fail "anonymous clone succeeded"
-	[ "$rc" -ne 124 ] || fail "anonymous clone timed out"
-	[ ! -e "$WORK/anon" ] || fail "anonymous clone left $WORK/anon behind"
-	expect_log 2 "gitproxy: upstream asked for credentials$" "anonymous clone"
-	expect_log 2 "Failed in [0-9]+ seconds, Requesting WWW-Authenticate$" "anonymous clone"
-	expect_log 0 "Succeeded in|Skipped update|Responding 5" "anonymous requests"
+	case "$github_status" in
+	401)
+		echo "GitHub answers anonymous info/refs with 401: expecting the proxy to ask for credentials"
+		n=$(http_status "$WORK/anon.headers")
+		[ "$n" = 401 ] || fail "anonymous info/refs: expected 401, got $n"
+		grep -qiE '^www-authenticate: *basic' "$WORK/anon.headers" ||
+			fail "anonymous info/refs: 401 without WWW-Authenticate: Basic"
+		expect_log 1 "gitproxy: upstream asked for credentials$" "anonymous info/refs"
+		expect_log 1 "Failed in [0-9]+ seconds, Requesting WWW-Authenticate$" "anonymous info/refs"
+		rc=0
+		timeout 120 git clone --quiet "$PROXY" "$WORK/anon" >"$WORK/anon.out" 2>&1 || rc=$?
+		cat "$WORK/anon.out"
+		[ "$rc" -ne 0 ] || fail "anonymous clone succeeded"
+		[ "$rc" -ne 124 ] || fail "anonymous clone timed out"
+		[ ! -e "$WORK/anon" ] || fail "anonymous clone left $WORK/anon behind"
+		expect_log 2 "gitproxy: upstream asked for credentials$" "anonymous clone"
+		expect_log 2 "Failed in [0-9]+ seconds, Requesting WWW-Authenticate$" "anonymous clone"
+		expect_log 0 "Succeeded in|Skipped update|Responding 5" "anonymous requests"
+		;;
+	200)
+		echo "GitHub answers anonymous info/refs with 200: expecting the proxy to serve it"
+		n=$(http_status "$WORK/anon.headers")
+		[ "$n" = 200 ] || fail "anonymous info/refs: expected 200, got $n"
+		snapshot "$WORK/s5.before"
+		timeout 300 git clone --quiet "$PROXY" "$WORK/anon" || fail "anonymous clone through the proxy failed"
+		snapshot "$WORK/s5.after"
+		expect_log 2 "Updating cache git of '$url_re'$|Skipped update of '$url_re'" "anonymous requests"
+		expect_log 0 "Requesting WWW-Authenticate|Failed in|Responding 5" "anonymous requests"
+		expect_upstream "anonymous clone" "$WORK/anon" refs "$WORK/s5.before" "$WORK/s5.after"
+		;;
+	*)
+		fail "anonymous info/refs directly against GitHub: expected 401 or 200, got $github_status"
+		;;
+	esac
 	show_step_log
 
+	# GitHub refuses a bad token whatever the repository's visibility.
 	step "6. A bad token"
 	local bad
 	bad=$(printf 'x-access-token:gho_%s' 0e2eNotARealToken0000000000000000000 | base64 -w0)
