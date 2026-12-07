@@ -239,12 +239,12 @@ expect_upstream() {
 }
 
 # http_status <file for headers> [curl args...]: the status of an info/refs
-# request to the proxy.
+# request to the proxy, or 000 if there was no response.
 http_status() {
 	local headers=$1
 	shift
 	curl -s -o /dev/null -D "$headers" -w '%{http_code}' --max-time 120 "$@" \
-		"$PROXY/info/refs?service=git-upload-pack"
+		"$PROXY/info/refs?service=git-upload-pack" || true
 }
 
 run_test() {
