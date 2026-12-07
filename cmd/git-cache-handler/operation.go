@@ -198,7 +198,7 @@ func classify(rc int, timedOut bool, out, capped string) (verdict, string) {
 	if notFoundRE.MatchString(out) {
 		return verdictNotFound, ""
 	}
-	if refusedRE.MatchString(out) {
+	if askpassRE.MatchString(out) || refusedRE.MatchString(out) {
 		return verdictRefused, ""
 	}
 	return verdictFailed, "upstream fetch failed"
@@ -250,6 +250,10 @@ var notFoundRE = regexp.MustCompile(`fatal: repository '[^']*' not found`)
 var refusedRE = regexp.MustCompile(
 	`could not read Username|could not read Password|Authentication failed for` +
 		`|The requested URL returned error: 40[13]`)
+
+// The line askpass writes to git's stderr: upstream answered 401 and git
+// asked for credentials, whatever git's own message says about it.
+var askpassRE = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(askpassMarker) + `$`)
 
 // upstreamUnavailable reports whether the output of a failed upstream command
 // means upstream is unavailable rather than that it refused the credentials:
@@ -426,12 +430,22 @@ func (o *operation) upstream(limit, killAfter time.Duration, args ...string) (st
 
 func (o *operation) upstreamCmd(args ...string) *exec.Cmd {
 	cmd := exec.Command("git", args...)
+	// classify matches git's English messages, so they must not be
+	// translated. Appended last, this overrides an inherited LC_ALL.
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	// git runs this program as askpass when upstream asks for credentials,
+	// so askpassMarker in the output says so. Without a path to it, git still
+	// fails, in words refusedRE may match.
+	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", askpassEnv+"=1")
+	if self, err := os.Executable(); err == nil {
+		cmd.Env = append(cmd.Env, "GIT_ASKPASS="+self)
+	}
 	if o.auth != "" {
 		// Passes the caller's Authorization to GitHub without persisting it.
 		// Env is readable only by this uid, unlike argv (via /proc) or the
 		// repo config (on disk). For these commands this replaces the
 		// pack-limit GIT_CONFIG_* entries.
-		cmd.Env = append(os.Environ(),
+		cmd.Env = append(cmd.Env,
 			"GIT_CONFIG_COUNT=1",
 			"GIT_CONFIG_KEY_0=http.extraHeader",
 			"GIT_CONFIG_VALUE_0=Authorization: "+o.auth)

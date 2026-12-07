@@ -4,8 +4,9 @@ package main
 // re-executed) against a local bare upstream, with real git, real
 // git-http-backend and real flock. A stub `git` first on PATH can slow down
 // or hang `remote update` or the credential probe, can leave a partial pack
-// behind, can SIGKILL an update or a local git command in the mirror, and
-// records updates and credential probes.
+// behind, can SIGKILL an update or a local git command in the mirror, can
+// reword the fatal errors of upstream commands, and records updates,
+// credential probes and the environment of upstream commands.
 // The handler's TMPDIR, which holds the probes' scratch repos, is per fixture.
 
 import (
@@ -31,7 +32,8 @@ import (
 const runAsHandler = "GIT_CACHE_HANDLER_TEST_MAIN"
 
 func TestMain(m *testing.M) {
-	if os.Getenv(runAsHandler) != "" {
+	// git runs this binary as askpass for a handler run in-process too.
+	if os.Getenv(runAsHandler) != "" || os.Getenv(askpassEnv) != "" {
 		os.Unsetenv(runAsHandler)
 		main()
 	}
@@ -39,6 +41,15 @@ func TestMain(m *testing.M) {
 }
 
 const stubGit = `#!/bin/bash
+case " $* " in
+  *" clone "*|*" update "*|*" --dry-run "*)
+    if [ -n "$REWORD_FATAL" ]; then
+      unset REWORD_FATAL
+      "$0" "$@" 2>&1 | sed 's/^fatal: .*/fatal: reworded/'
+      exit ${PIPESTATUS[0]}
+    fi
+    echo "${LC_ALL-unset} ${GIT_CONFIG_COUNT-unset} $*" >> "$STUB_OUT/upstream-env" ;;
+esac
 case "$*" in
   *" rev-parse --git-dir") [ -n "$KILL_REV_PARSE" ] && kill -KILL $$ ;;
   *" config --local --get "*) [ -n "$KILL_CONFIG_GET" ] && kill -KILL $$ ;;
@@ -440,7 +451,7 @@ func TestCloneThenUpdate(t *testing.T) {
 	if r.out != want401 || r.rc != 1 {
 		t.Errorf("refused update: rc %d\n%s", r.rc, r.out)
 	}
-	f.expectLogged(`^fatal: could not read Username for 'http://127\.0\.0\.1:\d+': No such device or address$`)
+	f.expectLogged(`^` + askpassMarker + `$`)
 	f.expectLogged(`^Failed in \d+ seconds, Requesting WWW-Authenticate$`)
 	r = f.request("HTTP_AUTHORIZATION=Basic YmFkOmJhZA==")
 	want403 := "Status: 403 Forbidden\nContent-Type: text/html\n\n<html><body>403 Forbidden</body></html>\n"
@@ -469,6 +480,145 @@ func TestCloneThenUpdate(t *testing.T) {
 		f.expectLogged(`^Responding 503 for 'https://github.com/o/r.git': upstream fetch failed$`)
 	}
 	if f.stamp() != s2 {
+		t.Errorf("failed update changed the stamp")
+	}
+}
+
+// TestUpstreamGitUntranslated checks that clone, update and credential check
+// run git in the C locale, whatever the handler's own locale, so that
+// classify sees git's English messages.
+func TestUpstreamGitUntranslated(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, gitConfigCount string
+		env                  []string
+	}{
+		// Without credentials git inherits the pack limits.
+		{"anonymous", "2", nil},
+		{"authenticated", "1", []string{authHeader}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			env := append([]string{"LC_ALL=de_DE.UTF-8", "LANGUAGE=de"}, tc.env...)
+			if r := f.request(env...); !r.served() {
+				t.Fatalf("clone not served: rc %d\n%s", r.rc, r.out)
+			}
+			f.commit("two")
+			if r := f.request(env...); !r.served() {
+				t.Fatalf("update not served: rc %d\n%s", r.rc, r.out)
+			}
+			if r := f.requestAfterUpdate(env...); !r.served() {
+				t.Fatalf("skip not served: rc %d\n%s", r.rc, r.out)
+			}
+			b, _ := os.ReadFile(filepath.Join(f.stubOut, "upstream-env"))
+			lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+			for i, cmd := range []string{" clone ", " remote update ", " fetch --dry-run "} {
+				if i >= len(lines) {
+					t.Errorf("no%sran", cmd)
+					continue
+				}
+				if !strings.Contains(lines[i], cmd) {
+					t.Errorf("upstream command %d is %q, want%s", i, lines[i], cmd)
+				}
+				if want := "C " + tc.gitConfigCount + " "; !strings.HasPrefix(lines[i], want) {
+					t.Errorf("upstream command %d run with LC_ALL and GIT_CONFIG_COUNT in %q, want prefix %q", i, lines[i], want)
+				}
+			}
+			if len(lines) != 3 {
+				t.Errorf("upstream commands:\n%s", b)
+			}
+		})
+	}
+}
+
+// TestCredentialRequestRecognized checks that upstream asking for
+// credentials is recognized by git running the handler as askpass, not by
+// git's wording, which the stub rewords: in a clone, an update and the check
+// before the lock wait, which answers at once.
+func TestCredentialRequestRecognized(t *testing.T) {
+	t.Parallel()
+	srv := statusUpstream(t)
+	for _, path := range []string{"clone", "update", "check before the lock wait"} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, "-lock-wait=10s")
+			if path != "clone" {
+				f.warm()
+			}
+			f.setInsteadOf(srv.URL + "/401/")
+			for _, tc := range []struct {
+				name, env, status, logged string
+			}{
+				{"anonymous", "", "Status: 401 Unauthorized", `^Failed in \d+ seconds, Requesting WWW-Authenticate$`},
+				{"authenticated", authHeader, "Status: 403 Forbidden", `^Failed in \d+ seconds$`},
+			} {
+				f.sink.reset()
+				env := []string{"REWORD_FATAL=1"}
+				if tc.env != "" {
+					env = append(env, tc.env)
+				}
+				var r response
+				if path == "check before the lock wait" {
+					release := f.holdLock()
+					r = f.request(env...)
+					release()
+					if r.elapsed > 3*time.Second {
+						t.Errorf("%s: answered after %v", tc.name, r.elapsed)
+					}
+					f.expectLogged(`^Refused before waiting for the lock of 'https://github.com/o/r.git': upstream refused the credentials$`)
+				} else {
+					r = f.request(env...)
+				}
+				if r.rc != 1 || r.status() != tc.status {
+					t.Errorf("%s: rc %d %q, want %q", tc.name, r.rc, r.status(), tc.status)
+				}
+				if challenged := strings.Contains(r.out, "\nWWW-Authenticate: "); challenged != (tc.env == "") {
+					t.Errorf("%s: WWW-Authenticate %v:\n%s", tc.name, challenged, r.out)
+				}
+				f.expectLogged(`^` + askpassMarker + `$`)
+				f.expectLogged(`^fatal: reworded$`)
+				if n := f.logged(`could not read Username`); n != 0 {
+					t.Errorf("%s: git's wording not reworded", tc.name)
+				}
+				f.expectLogged(tc.logged)
+				if n := f.logged(`^Failed in`); n != 1 {
+					t.Errorf("%s: %d Failed lines, want 1", tc.name, n)
+				}
+			}
+		})
+	}
+}
+
+// TestLocalFailureWithoutCredentials checks that an update failing on the
+// proxy's side, here on a stale ref lock in the mirror, answers a request
+// without credentials with a 503, not with a 401 that would not help.
+func TestLocalFailureWithoutCredentials(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.warm()
+	f.commit("two")
+	stale := filepath.Join(f.mirror(), "refs", "heads", "main.lock")
+	if err := os.MkdirAll(filepath.Dir(stale), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stale, nil, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	before := f.stamp()
+
+	r := f.request()
+	want := "Status: 503 Service Unavailable\nRetry-After: 30\nContent-Type: text/plain\n\ngit cache unavailable: upstream fetch failed\n"
+	if r.out != want || r.rc != 1 {
+		t.Errorf("rc %d\n%s", r.rc, r.out)
+	}
+	f.expectLogged(`main\.lock': File exists`)
+	f.expectLogged(`^Failed in \d+ seconds: upstream fetch failed \(rc=\d+\)$`)
+	f.expectLogged(`^Responding 503 for 'https://github.com/o/r.git': upstream fetch failed$`)
+	if _, err := os.Stat(stale); err != nil {
+		t.Errorf("stale ref lock: %v", err)
+	}
+	if f.stamp() != before {
 		t.Errorf("failed update changed the stamp")
 	}
 }
@@ -1415,8 +1565,8 @@ func TestUpstreamErrorStatus(t *testing.T) {
 		{srv.URL + "/418/", false, "503 Service Unavailable", `returned error: 418$`, failed, "upstream fetch failed"},
 		{srv.URL + "/garbage/", true, "503 Service Unavailable", `/info/refs not valid: is this a git repository\?$`, failed, "upstream fetch failed"},
 		{srv.URL + "/garbage/", false, "503 Service Unavailable", `/info/refs not valid: is this a git repository\?$`, failed, "upstream fetch failed"},
-		{srv.URL + "/401/", false, "401 Unauthorized", `^fatal: could not read Username for`, askAuth, ""},
-		{srv.URL + "/401/", true, "403 Forbidden", `^fatal: could not read Username for`, refused, ""},
+		{srv.URL + "/401/", false, "401 Unauthorized", `^` + askpassMarker + `$`, askAuth, ""},
+		{srv.URL + "/401/", true, "403 Forbidden", `^` + askpassMarker + `$`, refused, ""},
 		{srv.URL + "/403/", false, "401 Unauthorized", `returned error: 403$`, askAuth, ""},
 		{srv.URL + "/403/", true, "403 Forbidden", `returned error: 403$`, refused, ""},
 		{srv.URL + "/404/", false, "401 Unauthorized", `^fatal: repository '.*/404/o/r.git/' not found$`, notFound, ""},
@@ -1466,6 +1616,9 @@ func TestUpstreamErrorStatus(t *testing.T) {
 			}
 			if tc.status == "404 Not Found" && r.out != "Status: 404 Not Found\nContent-Type: text/html\n\n<html><body>404 Not Found</body></html>\n" {
 				t.Errorf("%s: got\n%s", name, r.out)
+			}
+			if tc.status == "401 Unauthorized" && !strings.Contains(r.out, "\nWWW-Authenticate: ") {
+				t.Errorf("%s: 401 without a challenge:\n%s", name, r.out)
 			}
 			// Any failed update cleans up, whatever the answer.
 			if _, err := os.Stat(f.tmpPack()); !os.IsNotExist(err) {

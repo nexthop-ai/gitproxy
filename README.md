@@ -64,7 +64,12 @@ For `GET <proxy>/github.com/<org>/<repo>/info/refs` the handler:
 4. If the clone, update or credential check failed, answers as described
    under [Responses](#responses): 401, 403 or 404 only when upstream's output
    says it refused the credentials or has no such repository, and 503
-   otherwise. A mirror that is not a git repository, or whose config cannot be
+   otherwise. Upstream git runs with `LC_ALL=C`, so that its messages are in
+   English and can be classified, and with the handler itself as
+   `GIT_ASKPASS`. When upstream answers 401 and git asks for credentials, the
+   handler gives it none and writes `gitproxy: upstream asked for credentials`
+   to git's output, so a credential request is recognized whatever git's
+   wording. A mirror that is not a git repository, or whose config cannot be
    repaired, gets a 500.
 5. Otherwise execs `git-http-backend`, which serves the request from the
    mirror.
@@ -232,6 +237,8 @@ to look for:
   `upstream fetch failed` or
   `could not set up the credential check (<error>)`. Not a failed request:
   it still waits, then updates or checks again.
+* `gitproxy: upstream asked for credentials`, in the output of an upstream git
+  command: upstream answered 401 and git asked for credentials
 * `Failed in N seconds, Requesting WWW-Authenticate` (401) and
   `Failed in N seconds` (403) when upstream refused the credentials
 * `Failed in N seconds: repository not found upstream` (404, or 401 without
