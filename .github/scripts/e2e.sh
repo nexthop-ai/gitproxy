@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+
+# Copyright Nexthop Systems Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 # End-to-end test of git-cache-handler as deployed: behind nginx and fcgiwrap
 # on this machine, serving this repository from GitHub. Written for a GitHub
 # Actions Ubuntu runner: it uses sudo, apt's nginx and fcgiwrap, systemd and

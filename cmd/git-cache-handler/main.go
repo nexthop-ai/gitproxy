@@ -1,3 +1,6 @@
+// Copyright Nexthop Systems Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 // git-cache-handler is the CGI program behind gitproxy's nginx/fcgiwrap
 // location. For an info/refs request it brings the bare mirror of the
 // requested repository up to date under a per-repo lock; every request then
