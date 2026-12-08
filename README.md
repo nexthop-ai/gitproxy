@@ -279,6 +279,13 @@ skips them too. `go test -race ./...` needs cgo and a C compiler. CI runs
 `gofmt`, `go vet` and `go test -race` on the minimum Go version from `go.mod`
 and on the latest stable release, and fails if any test skips.
 
+CI also runs the handler as deployed, behind nginx and fcgiwrap on an Ubuntu
+runner, and clones and fetches this repository from GitHub through it with
+the workflow's token: a cold clone, an update, parallel clones that share an
+update, a fetch, and requests without credentials or with a bad token. It
+checks the responses, the refs against GitHub's and the handler's syslog
+lines. See `.github/scripts/e2e.sh`.
+
 ## Releasing
 
 Push a tag:

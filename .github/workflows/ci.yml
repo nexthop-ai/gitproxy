@@ -92,3 +92,43 @@ jobs:
           name: git-cache-handler
           path: dist/
           if-no-files-found: error
+
+  # The handler as deployed, behind nginx and fcgiwrap, serving this repository
+  # from GitHub with the workflow's token. See .github/scripts/e2e.sh.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Build
+        run: CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/git-cache-handler" ./cmd/git-cache-handler
+
+      - name: Install nginx and fcgiwrap
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends nginx fcgiwrap
+
+      - name: Set up the proxy
+        run: .github/scripts/e2e.sh setup "$RUNNER_TEMP/git-cache-handler"
+
+      - name: Test
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: .github/scripts/e2e.sh test
+
+      - name: Dump logs
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: .github/scripts/e2e.sh dump
