@@ -32,28 +32,39 @@ step() {
 }
 
 # readme_location sets LOCATION to the location block for git in README.md's
-# nginx example, with the two settings that must differ here: the location is
-# restricted to github.com, as the README suggests, and fastcgi_pass uses
-# Debian's fcgiwrap socket. The block has no nested braces, so it ends at the
-# first line holding only "}".
+# nginx example, with the two settings that must differ here: the location
+# regex is the restriction the README suggests on a line of its own after the
+# example, and fastcgi_pass uses Debian's fcgiwrap socket. The block has no
+# nested braces, so it ends at the first line holding only "}".
 readme_location() {
-	local readme block
+	local readme restrict block
 	readme="$(dirname "$0")/../../README.md"
 	[ -r "$readme" ] || fail "cannot read $readme"
-	block=$(awk '
+	# The backticks are Markdown's.
+	# shellcheck disable=SC2016
+	restrict=$(sed -n 's/^`location ~ \(\^\/[^`]*\)`\.$/\1/p' "$readme")
+	[ -n "$restrict" ] || fail "found no suggested location restriction in $readme"
+	[ "$(wc -l <<<"$restrict")" -eq 1 ] ||
+		fail "found more than one suggested location restriction in $readme"
+
+	# The regex holds backslashes and "|", so it reaches awk through ENVIRON,
+	# which unlike -v does not process escapes.
+	block=$(RESTRICT=$restrict awk '
 		/^```nginx$/ { fence = 1; next }
 		fence && /^```$/ { exit }
-		fence && !inblock && /^[[:space:]]*location ~ .*info\/refs.*\{[[:space:]]*$/ { inblock = 1 }
+		fence && !inblock && /^[[:space:]]*location ~ .*info\/refs.*\{[[:space:]]*$/ {
+			inblock = 1
+			match($0, /^[[:space:]]*/)
+			$0 = substr($0, 1, RLENGTH) "location ~ " ENVIRON["RESTRICT"] " {"
+		}
 		inblock { print }
 		inblock && /^[[:space:]]*}[[:space:]]*$/ { exit }
-	' "$readme" | sed \
-		-e '1s#^\([[:space:]]*\)location ~ .*{[[:space:]]*$#\1location ~ ^/github\\.com/[^/]+/[^/]+/(?:info/refs|git-upload-pack)$ {#' \
-		-e 's#fastcgi_pass unix:[^;]*;#fastcgi_pass unix:/var/run/fcgiwrap.socket;#')
+	' "$readme" | sed -e 's#fastcgi_pass unix:[^;]*;#fastcgi_pass unix:/var/run/fcgiwrap.socket;#')
 
 	[ -n "$block" ] || fail "found no git location block in $readme's nginx example"
 	local want
 	for want in \
-		'location ~ ^/github\.com/[^/]+/[^/]+/(?:info/refs|git-upload-pack)$ {' \
+		"location ~ $restrict {" \
 		'fastcgi_pass unix:/var/run/fcgiwrap.socket;' \
 		"fastcgi_param SCRIPT_FILENAME $HANDLER;" \
 		"fastcgi_param HTTP_AUTHORIZATION \$http_authorization;"; do
