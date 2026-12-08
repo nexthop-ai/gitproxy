@@ -1,3 +1,6 @@
+// Copyright Nexthop Systems Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 // End-to-end tests: the handler runs as a CGI process (this test binary,
