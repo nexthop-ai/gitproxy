@@ -183,22 +183,22 @@ func TestClassify(t *testing.T) {
 
 func TestResponses(t *testing.T) {
 	for _, tc := range []struct {
-		write func(*bytes.Buffer)
+		reply reply
 		want  string
 	}{
-		{func(b *bytes.Buffer) { writeUnauthorized(b) },
+		{unauthorized(),
 			"Status: 401 Unauthorized\nContent-Type: text/html\nWWW-Authenticate: Basic realm=\"Git\", charset=\"UTF-8\"\n\n<html><body>401 Unauthorized</body></html>\n"},
-		{func(b *bytes.Buffer) { writeForbidden(b) },
+		{forbidden(),
 			"Status: 403 Forbidden\nContent-Type: text/html\n\n<html><body>403 Forbidden</body></html>\n"},
-		{func(b *bytes.Buffer) { writeNotFound(b) },
+		{notFound(),
 			"Status: 404 Not Found\nContent-Type: text/html\n\n<html><body>404 Not Found</body></html>\n"},
-		{func(b *bytes.Buffer) { writeInternalError(b, "cache path is not a git repository") },
+		{internalError("cache path is not a git repository"),
 			"Status: 500 Internal Server Error\nContent-Type: text/plain\n\ngit cache broken: cache path is not a git repository\n"},
-		{func(b *bytes.Buffer) { writeUnavailable(b, "upstream fetch stalled or timed out") },
+		{unavailable("upstream fetch stalled or timed out"),
 			"Status: 503 Service Unavailable\nRetry-After: 30\nContent-Type: text/plain\n\ngit cache unavailable: upstream fetch stalled or timed out\n"},
 	} {
 		var b bytes.Buffer
-		tc.write(&b)
+		tc.reply.writeCGI(&b)
 		if b.String() != tc.want {
 			t.Errorf("got %q, want %q", b.String(), tc.want)
 		}
@@ -383,6 +383,61 @@ func TestLockWithTimeoutLateLock(t *testing.T) {
 	defer other.Close()
 	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		t.Errorf("lock not released after giving up: %v", err)
+	}
+}
+
+// The caller closes its file once it gives up, and the kernel hands the
+// descriptor number to the next file opened. The lock arriving later must not
+// touch that file's lock. Not parallel: it sets package hooks.
+func TestLockWithTimeoutReusedDescriptor(t *testing.T) {
+	dir := t.TempDir()
+	holder := lockedBy(t, filepath.Join(dir, "a.lock"))
+	defer holder.Close()
+	reported := make(chan struct{})
+	testLockHooks = &lockHooks{gaveUp: func() {}, reported: func() { close(reported) }}
+	t.Cleanup(func() { testLockHooks = nil })
+
+	g, err := openLock(filepath.Join(dir, "a.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd := g.Fd()
+	if ok, err := lockWithTimeout(g, 100*time.Millisecond); ok || err != nil {
+		t.Fatalf("held lock: %v %v", ok, err)
+	}
+	g.Close()
+
+	name := filepath.Join(dir, "b.lock")
+	var reused *os.File
+	for i := 0; reused == nil; i++ {
+		if i == 100 {
+			t.Fatalf("descriptor %d not reused", fd)
+		}
+		f, err := openLock(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if f.Fd() == fd {
+			reused = f
+		}
+	}
+	if ok, err := tryLock(reused); !ok || err != nil {
+		t.Fatalf("free lock: %v %v", ok, err)
+	}
+
+	// LOCK_UN rather than Close: a forked child may share the descriptor.
+	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	<-reported
+	other, err := openLock(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if ok, err := tryLock(other); ok || err != nil {
+		t.Errorf("the abandoned wait released another file's lock: %v %v", ok, err)
 	}
 }
 
