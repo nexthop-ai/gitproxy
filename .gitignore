@@ -14,3 +14,4 @@ coverage.*
 *.swp
 *~
 .DS_Store
+/bazel-*

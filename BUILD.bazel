@@ -1,0 +1,15 @@
+# packaging/build.sh puts the binaries and the version in dist/.
+exports_files(
+    [
+        "LICENSE",
+        "NOTICE",
+        "README.md",
+        "dist/git-cache-handler-linux-amd64",
+        "dist/git-cache-handler-linux-arm64",
+        "dist/VERSION",
+        "selinux/gitproxy.cil",
+        "systemd/gitproxy.service",
+        "systemd/gitproxy.socket",
+    ],
+    visibility = ["//packaging:__pkg__"],
+)

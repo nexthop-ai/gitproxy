@@ -1,0 +1,3 @@
+# Flags for gitproxy.service, such as -max-serving=16 or -drain-delay=30s; see
+# git-cache-handler -help. Restart gitproxy.service to apply a change.
+GITPROXY_FLAGS=""

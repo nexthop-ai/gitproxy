@@ -1,0 +1,177 @@
+load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files")
+load("@rules_pkg//pkg:rpm.bzl", "pkg_rpm")
+load("@rules_pkg//pkg:deb.bzl", "pkg_deb")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+
+DESCRIPTION = "Caching proxy for git clones and fetches over HTTPS"
+
+HOMEPAGE = "https://github.com/nexthop-ai/gitproxy"
+
+MAINTAINER = "Nexthop Systems Inc."
+
+# The units run the server as nginx's user, which is www-data on Debian.
+[
+    genrule(
+        name = "redhat-" + unit,
+        srcs = ["//:systemd/gitproxy." + unit],
+        outs = ["redhat/gitproxy." + unit],
+        cmd = "sed 's/www-data/nginx/' $< > $@",
+    )
+    for unit in [
+        "service",
+        "socket",
+    ]
+]
+
+pkg_files(
+    name = "units-deb",
+    srcs = [
+        "//:systemd/gitproxy.service",
+        "//:systemd/gitproxy.socket",
+    ],
+    attributes = pkg_attributes(mode = "0644"),
+    prefix = "/usr/lib/systemd/system",
+)
+
+pkg_files(
+    name = "units-rpm",
+    srcs = [
+        ":redhat-service",
+        ":redhat-socket",
+    ],
+    attributes = pkg_attributes(mode = "0644"),
+    prefix = "/usr/lib/systemd/system",
+)
+
+pkg_files(
+    name = "settings-deb",
+    srcs = ["gitproxy.default"],
+    attributes = pkg_attributes(mode = "0644"),
+    prefix = "/etc/default",
+    renames = {"gitproxy.default": "gitproxy"},
+)
+
+pkg_files(
+    name = "settings-rpm",
+    srcs = ["gitproxy.default"],
+    attributes = pkg_attributes(
+        mode = "0644",
+        rpm_filetag = "%config(noreplace)",
+    ),
+    prefix = "/etc/sysconfig",
+    renames = {"gitproxy.default": "gitproxy"},
+)
+
+pkg_files(
+    name = "docs",
+    srcs = [
+        "//:LICENSE",
+        "//:NOTICE",
+        "//:README.md",
+    ],
+    attributes = pkg_attributes(mode = "0644"),
+    prefix = "/usr/share/doc/gitproxy",
+)
+
+pkg_files(
+    name = "selinux",
+    srcs = ["//:selinux/gitproxy.cil"],
+    attributes = pkg_attributes(mode = "0644"),
+    prefix = "/usr/share/selinux/packages",
+)
+
+[
+    pkg_files(
+        name = "bin-" + arch,
+        srcs = ["//:dist/git-cache-handler-linux-" + arch],
+        attributes = pkg_attributes(mode = "0755"),
+        prefix = "/usr/bin",
+        renames = {"//:dist/git-cache-handler-linux-" + arch: "git-cache-handler"},
+    )
+    for arch in [
+        "amd64",
+        "arm64",
+    ]
+]
+
+[
+    pkg_rpm(
+        name = "rpm-" + arch,
+        srcs = [
+            ":bin-" + arch,
+            ":docs",
+            ":selinux",
+            ":settings-rpm",
+            ":units-rpm",
+        ],
+        # Not the architecture attribute: rpmbuild refuses a BuildArch that is
+        # not the host's.
+        defines = {
+            "_build_id_links": "none",
+            "_target_cpu": rpm_arch,
+        },
+        description = DESCRIPTION,
+        license = "Apache-2.0",
+        package_name = "gitproxy",
+        post_scriptlet_file = "rpm-post.sh",
+        postun_scriptlet_file = "rpm-postun.sh",
+        preun_scriptlet_file = "rpm-preun.sh",
+        release = "1",
+        # nginx for its user, which the units name.
+        requires = [
+            "git-core",
+            "nginx",
+        ],
+        requires_contextual = {"post": [
+            "libselinux-utils",
+            "policycoreutils",
+        ]},
+        summary = DESCRIPTION,
+        url = HOMEPAGE,
+        version_file = "//:dist/VERSION",
+    )
+    for arch, rpm_arch in [
+        ("amd64", "x86_64"),
+        ("arm64", "aarch64"),
+    ]
+]
+
+[
+    pkg_tar(
+        name = "deb-data-" + arch,
+        srcs = [
+            ":bin-" + arch,
+            ":docs",
+            ":settings-deb",
+            ":units-deb",
+        ],
+    )
+    for arch in [
+        "amd64",
+        "arm64",
+    ]
+]
+
+[
+    pkg_deb(
+        name = "deb-" + arch,
+        architecture = arch,
+        conffiles = ["/etc/default/gitproxy"],
+        data = ":deb-data-" + arch,
+        depends = ["git"],
+        description = DESCRIPTION,
+        homepage = HOMEPAGE,
+        maintainer = MAINTAINER,
+        package = "gitproxy",
+        postinst = "deb-postinst.sh",
+        postrm = "deb-postrm.sh",
+        prerm = "deb-prerm.sh",
+        recommends = ["nginx"],
+        section = "vcs",
+        version_file = "//:dist/VERSION",
+    )
+    for arch in [
+        "amd64",
+        "arm64",
+    ]
+]

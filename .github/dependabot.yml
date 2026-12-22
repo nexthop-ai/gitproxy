@@ -19,3 +19,12 @@ updates:
     groups:
       tools:
         patterns: ["*"]
+
+  # Bazel only makes the packages.
+  - package-ecosystem: bazel
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      bazel:
+        patterns: ["*"]
