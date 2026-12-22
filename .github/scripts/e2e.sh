@@ -3,13 +3,14 @@
 # Copyright Nexthop Systems Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-# End-to-end test of git-cache-handler as deployed: behind nginx and fcgiwrap
-# on this machine, serving this repository from GitHub. Written for a GitHub
-# Actions Ubuntu runner: it uses sudo, apt's nginx and fcgiwrap, systemd and
-# the journal.
+# End-to-end test of git-cache-handler as deployed: behind nginx on this
+# machine, as a FastCGI server or under fcgiwrap, serving this repository from
+# GitHub. Written for a GitHub Actions Ubuntu runner: it uses sudo, apt's nginx
+# and fcgiwrap, systemd and the journal.
 #
-#   e2e.sh setup <binary>  install the handler, configure and start nginx and
-#                          fcgiwrap
+#   e2e.sh setup <server|fcgiwrap> <binary>
+#                          install the handler, configure and start nginx and
+#                          the handler's server or fcgiwrap
 #   e2e.sh test            run the checks; needs GITHUB_TOKEN and
 #                          GITHUB_REPOSITORY, and PR_NUMBER for a pull request
 #   e2e.sh dump            print the handler's log, nginx's logs and the
@@ -17,8 +18,8 @@
 set -euo pipefail
 
 readonly PORT=8080
-readonly HANDLER=/var/www/git-proxy/git-cache-handler
-readonly CACHE_ROOT=/var/www/git-cache
+readonly HANDLER=/usr/bin/git-cache-handler
+readonly CACHE_ROOT=/var/cache/gitproxy
 readonly WEB_USER=www-data
 # Parallel requests in the coalescing check. fcgiwrap gets more processes than
 # this, since each one serves a single request at a time.
@@ -35,13 +36,12 @@ step() {
 	echo "=== $*"
 }
 
-# readme_location sets LOCATION to the location block for git in README.md's
-# nginx example, with the two settings that must differ here: the location
-# regex is the restriction the README suggests on a line of its own after the
-# example, and fastcgi_pass uses Debian's fcgiwrap socket. The block has no
-# nested braces, so it ends at the first line holding only "}".
-readme_location() {
-	local readme restrict block
+# readme_conf sets CONF to README.md's nginx example, with what must differ
+# here: plain HTTP on a port of the job's own, the location restricted by the
+# regex the README suggests on a line of its own after the example, and for
+# fcgiwrap the upstream block that the README gives for it.
+readme_conf() {
+	local mode=$1 readme restrict fence
 	readme="$(dirname "$0")/../../README.md"
 	[ -r "$readme" ] || fail "cannot read $readme"
 	# The backticks are Markdown's.
@@ -51,80 +51,84 @@ readme_location() {
 	[ "$(wc -l <<<"$restrict")" -eq 1 ] ||
 		fail "found more than one suggested location restriction in $readme"
 
+	# nginx_fence <n>: the README's nth nginx example.
+	nginx_fence() {
+		awk -v n="$1" '
+			/^```nginx$/ { fence++; next }
+			/^```$/ { if (fence == n && !done) done = 1; next }
+			fence == n && !done { print }
+		' "$readme"
+	}
+	fence=$(nginx_fence 1)
+	if [ "$mode" = fcgiwrap ]; then
+		fence="$(nginx_fence 2)
+$(sed '1,/^}$/d' <<<"$fence")"
+	fi
+
 	# The regex holds backslashes and "|", so it reaches awk through ENVIRON,
 	# which unlike -v does not process escapes.
-	block=$(RESTRICT=$restrict awk '
-		/^```nginx$/ { fence = 1; next }
-		fence && /^```$/ { exit }
-		fence && !inblock && /^[[:space:]]*location ~ .*info\/refs.*\{[[:space:]]*$/ {
-			inblock = 1
-			match($0, /^[[:space:]]*/)
-			$0 = substr($0, 1, RLENGTH) "location ~ " ENVIRON["RESTRICT"] " {"
-		}
-		inblock { print }
-		inblock && /^[[:space:]]*}[[:space:]]*$/ { exit }
-	' "$readme" | sed -e 's#fastcgi_pass unix:[^;]*;#fastcgi_pass unix:/var/run/fcgiwrap.socket;#')
+	CONF=$(RESTRICT=$restrict LISTEN_PORT=$PORT awk '
+		/^[[:space:]]*ssl_/ { next }
+		/^[[:space:]]*listen / { print "    listen 127.0.0.1:" ENVIRON["LISTEN_PORT"] ";"; next }
+		/^[[:space:]]*location ~ .*info\/refs/ { print "    location ~ " ENVIRON["RESTRICT"] " {"; next }
+		{ print }
+	' <<<"$fence")
 
-	[ -n "$block" ] || fail "found no git location block in $readme's nginx example"
 	local want
 	for want in \
+		"listen 127.0.0.1:$PORT;" \
 		"location ~ $restrict {" \
-		'fastcgi_pass unix:/var/run/fcgiwrap.socket;' \
+		"location = /healthz {" \
+		"fastcgi_pass gitproxy;" \
 		"fastcgi_param SCRIPT_FILENAME $HANDLER;" \
+		"fastcgi_param GITPROXY_CACHE_ROOT $CACHE_ROOT;" \
 		"fastcgi_param HTTP_AUTHORIZATION \$http_authorization;"; do
-		grep -qF -- "$want" <<<"$block" ||
-			fail "the location block from $readme's nginx example lacks '$want'"
+		grep -qF -- "$want" <<<"$CONF" ||
+			fail "the configuration from $readme's nginx example lacks '$want'"
 	done
-	[ "$(tail -n 1 <<<"$block" | tr -d '[:space:]')" = "}" ] ||
-		fail "the location block from $readme's nginx example does not end in '}'"
-	LOCATION=$block
+	case "$mode" in
+	server) want='server unix:/run/gitproxy/gitproxy.sock;' ;;
+	fcgiwrap) want='server unix:/var/run/fcgiwrap.socket;' ;;
+	esac
+	[ "$(sed -n 's/^[[:space:]]*\(server unix:.*\)/\1/p' <<<"$CONF")" = "$want" ] ||
+		fail "the upstream block from $readme's nginx examples does not hold just '$want'"
 }
 
 setup() {
-	local binary=$1 i
+	local mode=$1 binary=$2 i units
 
 	sudo install -D -m 0755 "$binary" "$HANDLER"
 	"$HANDLER" -version
-	sudo install -d -o "$WEB_USER" -g "$WEB_USER" -m 0755 "$CACHE_ROOT"
 
-	sudo mkdir -p /etc/systemd/system/fcgiwrap.service.d
-	sudo tee /etc/systemd/system/fcgiwrap.service.d/e2e.conf >/dev/null <<EOF
-[Service]
-ExecStart=
-ExecStart=/usr/sbin/fcgiwrap -f -c $FCGI_CHILDREN
-EOF
-
-	# The README's git location, in a server of the job's own on plain HTTP.
-	local conf
-	readme_location
-	conf=$(
-		cat <<EOF
-server {
-    listen 127.0.0.1:$PORT;
-    server_name _;
-
-    # Health check.
-    location / {
-        return 200;
-    }
-
-$LOCATION
-}
-EOF
-	)
+	readme_conf "$mode"
 	echo "--- /etc/nginx/sites-available/gitproxy"
-	printf '%s\n' "$conf"
+	printf '%s\n' "$CONF"
 	echo "---"
-	printf '%s\n' "$conf" | sudo tee /etc/nginx/sites-available/gitproxy >/dev/null
+	printf '%s\n' "$CONF" | sudo tee /etc/nginx/sites-available/gitproxy >/dev/null
 	sudo rm -f /etc/nginx/sites-enabled/default
 	sudo ln -sf /etc/nginx/sites-available/gitproxy /etc/nginx/sites-enabled/gitproxy
 	sudo nginx -t
 
-	sudo systemctl daemon-reload
-	sudo systemctl stop fcgiwrap.service fcgiwrap.socket || true
-	sudo systemctl start fcgiwrap.socket fcgiwrap.service
+	if [ "$mode" = server ]; then
+		units="gitproxy.socket"
+		sudo install -m 0644 "$(dirname "$0")"/../../systemd/gitproxy.{socket,service} /etc/systemd/system/
+		sudo systemctl daemon-reload
+	else
+		units="fcgiwrap.socket fcgiwrap.service"
+		sudo install -d -o "$WEB_USER" -g "$WEB_USER" -m 0750 "$CACHE_ROOT"
+		sudo mkdir -p /etc/systemd/system/fcgiwrap.service.d
+		sudo tee /etc/systemd/system/fcgiwrap.service.d/e2e.conf >/dev/null <<EOF
+[Service]
+ExecStart=
+ExecStart=/usr/sbin/fcgiwrap -f -c $FCGI_CHILDREN
+EOF
+		sudo systemctl daemon-reload
+		sudo systemctl stop fcgiwrap.service fcgiwrap.socket || true
+	fi
+	# shellcheck disable=SC2086
+	sudo systemctl start $units
 	sudo systemctl restart nginx.service
-	for unit in fcgiwrap.socket fcgiwrap.service nginx.service; do
+	for unit in $units nginx.service; do
 		systemctl is-active --quiet "$unit" || fail "$unit is not running"
 	done
 
@@ -132,14 +136,15 @@ EOF
 	local procs=0
 	for i in $(seq 30); do
 		procs=$(pgrep -c -u "$WEB_USER" -x fcgiwrap || true)
-		if [ "$procs" -gt "$FCGI_CHILDREN" ] && curl -fsS -o /dev/null "http://127.0.0.1:$PORT/"; then
-			echo "nginx is up on port $PORT, fcgiwrap has $((procs - 1)) children"
+		if { [ "$mode" = server ] || [ "$procs" -gt "$FCGI_CHILDREN" ]; } &&
+			[ "$(curl -sS "http://127.0.0.1:$PORT/healthz")" = ok ]; then
+			echo "nginx and the handler ($mode) are up on port $PORT"
 			return 0
 		fi
 		sleep 1
 	done
 	echo "fcgiwrap processes: $procs"
-	fail "nginx did not answer its health check on port $PORT, or fcgiwrap did not start $FCGI_CHILDREN children"
+	fail "the health check on port $PORT did not pass, or fcgiwrap did not start $FCGI_CHILDREN children"
 }
 
 # The handler's log lines, as the journal got them from /dev/log.
@@ -458,7 +463,29 @@ run_test() {
 	expect_log 0 "Succeeded in|Skipped update|Requesting WWW-Authenticate|Responding 5" "bad token"
 	show_step_log
 
-	step "7. No credentials in the cache"
+	# Requests keep coming while the server restarts: those running finish, and
+	# the rest wait for the new one.
+	step "7. A restart under load"
+	if systemctl is-active --quiet gitproxy.socket; then
+		local pid
+		pid=$(systemctl show -p MainPID --value gitproxy.service)
+		pids=()
+		for i in $(seq "$PARALLEL"); do
+			with_token timeout 300 git clone --quiet "$PROXY" "$WORK/r$i" &
+			pids+=("$!")
+			sleep 0.2
+		done
+		sudo systemctl restart gitproxy.service
+		for i in $(seq "$PARALLEL"); do
+			wait "${pids[$((i - 1))]}" || fail "clone $i of $PARALLEL failed during a restart"
+		done
+		[ "$(systemctl show -p MainPID --value gitproxy.service)" != "$pid" ] || fail "the server did not restart"
+		[ "$(curl -sS "http://127.0.0.1:$PORT/healthz")" = ok ] || fail "the health check fails after a restart"
+	else
+		echo "No server to restart under fcgiwrap"
+	fi
+
+	step "8. No credentials in the cache"
 	# The patterns go on stdin: sudo logs its command line.
 	if printf '%s\n' "$GITHUB_TOKEN" "$AUTH" | sudo grep -rqF -f - "$CACHE_ROOT"; then
 		fail "the token is stored under $CACHE_ROOT"
@@ -486,8 +513,9 @@ dump() {
 	sudo cat /var/log/nginx/access.log
 	echo "::endgroup::"
 	echo "::group::Service status"
-	systemctl status --no-pager fcgiwrap.socket fcgiwrap.service nginx.service
-	sudo journalctl --no-pager -o short-precise -u fcgiwrap.socket -u fcgiwrap.service -u nginx.service
+	systemctl status --no-pager gitproxy.socket gitproxy.service fcgiwrap.socket fcgiwrap.service nginx.service
+	sudo journalctl --no-pager -o short-precise -u gitproxy.socket -u gitproxy.service \
+		-u fcgiwrap.socket -u fcgiwrap.service -u nginx.service
 	echo "::endgroup::"
 	echo "::group::Cache root"
 	sudo ls -laR "$CACHE_ROOT" | head -n 200
@@ -497,10 +525,12 @@ dump() {
 
 case "${1:-}" in
 setup)
-	[ $# -eq 2 ] || fail "usage: $0 setup <binary>"
-	setup "$2"
+	case "$#:${2:-}" in
+	3:server | 3:fcgiwrap) setup "$2" "$3" ;;
+	*) fail "usage: $0 setup <server|fcgiwrap> <binary>" ;;
+	esac
 	;;
 test) run_test ;;
 dump) dump ;;
-*) fail "usage: $0 setup <binary> | test | dump" ;;
+*) fail "usage: $0 setup <server|fcgiwrap> <binary> | test | dump" ;;
 esac

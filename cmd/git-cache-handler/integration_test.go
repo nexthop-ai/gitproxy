@@ -3,7 +3,8 @@
 
 package main
 
-// End-to-end tests: the handler runs as a CGI process (this test binary,
+// End-to-end tests: the handler runs as a CGI process or, with
+// GITPROXY_TEST_MODE=fastcgi, as a FastCGI server (this test binary,
 // re-executed) against a local bare upstream, with real git, real
 // git-http-backend and real flock. A stub `git` first on PATH can slow down
 // or hang `remote update` or the credential probe, can leave a partial pack
@@ -97,6 +98,9 @@ type fixture struct {
 	tmp       string
 	sink      *syslogSink
 	flags     []string
+
+	mu      sync.Mutex
+	servers map[string]*testServer
 }
 
 func newFixture(t *testing.T, flags ...string) *fixture {
@@ -286,7 +290,8 @@ func (r response) served() bool {
 	return r.rc == 0 && strings.Contains(r.out, "application/x-git-upload-pack-advertisement")
 }
 
-// request runs the handler for an info/refs request, as fcgiwrap would.
+// request sends the handler an info/refs request, as nginx would: through
+// fcgiwrap, or to a FastCGI server in that test mode.
 func (f *fixture) request(env ...string) response {
 	f.t.Helper()
 	return f.requestPath("/github.com/o/r.git/info/refs", env...)
@@ -294,6 +299,9 @@ func (f *fixture) request(env ...string) response {
 
 func (f *fixture) requestPath(pathInfo string, env ...string) response {
 	f.t.Helper()
+	if fastCGIMode {
+		return f.requestFastCGI(pathInfo, env...)
+	}
 	args := append([]string{"-cache-root", f.cache, "-syslog-socket", f.sink.path}, f.flags...)
 	cmd := exec.Command(os.Args[0], args...)
 	cmd.Env = append(f.baseEnv(),
@@ -1210,18 +1218,19 @@ func TestSkipWithoutWaitChecksCredentials(t *testing.T) {
 		}
 		f.sink.reset()
 		f.resetCounts()
-		lock, err := openLock(f.mirror() + ".lock")
+		lf, err := openLock(f.mirror() + ".lock")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ok, err := tryLock(lock); !ok || err != nil {
+		lock := &mirrorLock{File: lf}
+		if ok, err := lock.try(); !ok || err != nil {
 			t.Fatalf("lock: %v %v", ok, err)
 		}
 		arrival := time.Now().Add(-time.Second).UnixNano()
 		if err := writeStamp(f.mirror()+".updated", time.Now().UnixNano()); err != nil {
 			t.Fatal(err)
 		}
-		log := openSyslog(f.sink.path)
+		log := openSyslog(f.sink.path, "1")
 		var replies []reply
 		op := &operation{cfg: defaultConfig(), repo: newRepo(f.cache, "/github.com/o/r.git/info/refs"),
 			log: log, respond: func(r reply) { replies = append(replies, r) }, arrival: arrival, lock: lock}

@@ -1,0 +1,6 @@
+; Let nginx connect to the server's socket. The server runs unconfined, like
+; other services without a policy of their own.
+; EL9 looks up /run paths under /var/run, EL10 the other way around.
+(filecon "/var/run/gitproxy(/.*)?" any (system_u object_r httpd_var_run_t ((s0) (s0))))
+(filecon "/run/gitproxy(/.*)?" any (system_u object_r httpd_var_run_t ((s0) (s0))))
+(allow httpd_t unconfined_service_t (unix_stream_socket (connectto)))

@@ -1,19 +1,22 @@
 // Copyright Nexthop Systems Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// git-cache-handler is the CGI program behind gitproxy's nginx/fcgiwrap
-// location. For an info/refs request it brings the bare mirror of the
-// requested repository up to date under a per-repo lock; every request then
-// ends in git-http-backend, which serves it from the mirror.
+// git-cache-handler is the program behind gitproxy's nginx location: a FastCGI
+// server with -listen, else a CGI program run by fcgiwrap. For an info/refs
+// request it brings the bare mirror of the requested repository up to date
+// under a per-repo lock; every request then ends in git-http-backend, which
+// serves it from the mirror.
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -29,6 +32,10 @@ type config struct {
 	lowSpeedLimit   int
 	lowSpeedTime    int
 	syslogSocket    string
+	listen          string // empty: handle one CGI request
+	maxServing      int
+	drainDelay      time.Duration
+	drainTimeout    time.Duration
 	showVersion     bool
 }
 
@@ -53,6 +60,9 @@ func defaultConfig() config {
 		lowSpeedLimit: 1000,
 		lowSpeedTime:  60,
 		syslogSocket:  "/dev/log",
+		// Bounds the memory of concurrent pack-objects; see setPackLimits.
+		maxServing:   32,
+		drainTimeout: 60 * time.Second,
 	}
 }
 
@@ -94,6 +104,10 @@ func main() {
 		fmt.Println(versionString())
 		os.Exit(0)
 	}
+	setupEnv()
+	if cfg.listen != "" {
+		os.Exit(serve(cfg))
+	}
 	os.Exit(run(cfg, os.Stdout))
 }
 
@@ -108,10 +122,17 @@ func askpass() int {
 	return 1
 }
 
-// parseConfig applies flags to the defaults. fcgiwrap runs the program
-// without arguments; the flags exist for tests.
+// cacheRootEnv sets the cache root where flags can't be given: fcgiwrap runs
+// the program without arguments, but with nginx's fastcgi_params in its
+// environment.
+const cacheRootEnv = "GITPROXY_CACHE_ROOT"
+
+// parseConfig applies the environment, then flags, to the defaults.
 func parseConfig(args []string) (config, error) {
 	cfg := defaultConfig()
+	if root := os.Getenv(cacheRootEnv); root != "" {
+		cfg.cacheRoot = root
+	}
 	fs := flag.NewFlagSet("git-cache-handler", flag.ContinueOnError)
 	fs.StringVar(&cfg.cacheRoot, "cache-root", cfg.cacheRoot, "directory holding the mirrors")
 	fs.DurationVar(&cfg.lockWait, "lock-wait", cfg.lockWait, "how long to wait for the per-repo lock")
@@ -120,22 +141,41 @@ func parseConfig(args []string) (config, error) {
 	fs.DurationVar(&cfg.probeTimeout, "probe-timeout", cfg.probeTimeout, "cap on each upstream credential check")
 	fs.IntVar(&cfg.lowSpeedTime, "low-speed-time", cfg.lowSpeedTime, "http.lowSpeedTime for upstream transfers, in seconds")
 	fs.StringVar(&cfg.syslogSocket, "syslog-socket", cfg.syslogSocket, "local syslog socket")
+	fs.StringVar(&cfg.listen, "listen", "", "run as a FastCGI server on this Unix socket, or on the one passed by systemd if \"systemd\"")
+	fs.IntVar(&cfg.maxServing, "max-serving", cfg.maxServing, "FastCGI server: git-upload-pack requests served at a time, and credential checks run at a time")
+	fs.DurationVar(&cfg.drainDelay, "drain-delay", cfg.drainDelay, "FastCGI server: on SIGTERM, how long to fail health checks but still take new requests")
+	fs.DurationVar(&cfg.drainTimeout, "drain-timeout", cfg.drainTimeout, "FastCGI server: how long running requests then get to finish")
 	fs.BoolVar(&cfg.showVersion, "version", false, "print the version and exit")
-	return cfg, fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return cfg, err
+	}
+	if cfg.maxServing < 1 {
+		err := errors.New("-max-serving must be at least 1")
+		fmt.Fprintf(os.Stderr, "git-cache-handler: %v\n", err)
+		return cfg, err
+	}
+	return cfg, nil
 }
 
-// run handles one CGI request. It returns only if the request ends without
-// git-http-backend, with the exit status to use.
-func run(cfg config, stdout io.Writer) int {
+// setupEnv sets what every git command this process runs inherits.
+func setupEnv() {
 	// fcgiwrap passes only the FastCGI params as the environment, which
 	// normally leaves PATH unset.
 	if _, ok := os.LookupEnv("PATH"); !ok {
 		os.Setenv("PATH", defaultPath)
 	}
 	setPackLimits()
+}
 
-	log := openSyslog(cfg.syslogSocket)
+// run handles one CGI request. It returns only if the request ends without
+// git-http-backend, with the exit status to use.
+func run(cfg config, stdout io.Writer) int {
 	req := request{pathInfo: os.Getenv("PATH_INFO"), auth: os.Getenv("HTTP_AUTHORIZATION")}
+	if req.pathInfo == healthPath {
+		health(cfg).writeCGI(stdout)
+		return 0
+	}
+	log := openSyslog(cfg.syslogSocket, strconv.Itoa(os.Getpid()))
 	if isInfoRefs(req.pathInfo) {
 		if !refresh(cfg, req, log, func(r reply) { r.writeCGI(stdout) }) {
 			log.Close()
@@ -169,6 +209,11 @@ func setPackLimits() {
 type request struct {
 	pathInfo string // e.g. /github.com/org/repo.git/info/refs
 	auth     string // Authorization header, empty if none
+
+	// Shared by the requests of a server, nil for CGI.
+	gate    func(lockFile string) chan struct{} // see mirrorLock
+	probing chan struct{}                       // holds an element per running credential check
+	abort   <-chan struct{}                     // closed to end upstream git commands and waits
 }
 
 // refresh brings the mirror up to date for an info/refs request. It reports
@@ -203,10 +248,14 @@ func refresh(cfg config, req request, log *syslogWriter, respond func(reply)) (s
 	if err := os.MkdirAll(parentDir(r.path), 0o777); err != nil {
 		fmt.Fprintf(os.Stderr, "git-cache-handler: %v\n", err)
 	}
-	lock, err := openLock(r.lockFile)
+	f, err := openLock(r.lockFile)
 	if err != nil {
 		failed(err)
 		return false
+	}
+	lock := &mirrorLock{File: f}
+	if req.gate != nil {
+		lock.gate = req.gate(r.lockFile)
 	}
 	defer lock.Close()
 
@@ -217,15 +266,18 @@ func refresh(cfg config, req request, log *syslogWriter, respond func(reply)) (s
 	arrival := arrivedAt.UnixNano()
 
 	op := operation{
-		cfg:     cfg,
-		repo:    r,
-		log:     log,
-		respond: respond,
-		auth:    req.auth,
-		arrival: arrival,
+		cfg:       cfg,
+		repo:      r,
+		log:       log,
+		respond:   respond,
+		auth:      req.auth,
+		waitUntil: arrivedAt.Add(cfg.lockWait),
+		arrival:   arrival,
+		probing:   req.probing,
+		abort:     req.abort,
 	}
 
-	locked, err := tryLock(lock)
+	locked, err := lock.try()
 	if err != nil {
 		failed(err)
 		return false
@@ -258,7 +310,7 @@ func refresh(cfg config, req request, log *syslogWriter, respond func(reply)) (s
 		}
 		// Counted from arrival: the check comes out of the wait, so lockWait
 		// plus updateTimeout still bounds the request for nginx.
-		locked, err = lockWithTimeout(lock, cfg.lockWait-time.Since(arrivedAt))
+		locked, err = lock.wait(cfg.lockWait-time.Since(arrivedAt), req.abort)
 		if err != nil {
 			failed(err)
 			return false
@@ -285,22 +337,38 @@ func refresh(cfg config, req request, log *syslogWriter, respond func(reply)) (s
 	return false
 }
 
+// execPath is where git installs git-http-backend and the programs that
+// git-http-backend runs: /usr/libexec/git-core on RedHat, /usr/lib/git-core on
+// Debian.
+func execPath() (string, error) {
+	out, err := exec.Command("git", "--exec-path").Output()
+	if err != nil {
+		return "", fmt.Errorf("git --exec-path: %v", err)
+	}
+	return strings.TrimRight(string(out), "\n"), nil
+}
+
+// backendEnv is what git-http-backend needs besides the request.
+func backendEnv(cacheRoot, core string) []string {
+	return []string{
+		"GIT_PROJECT_ROOT=" + cacheRoot,
+		"GIT_HTTP_EXPORT_ALL=1",
+		"PATH=" + core + ":" + os.Getenv("PATH"),
+	}
+}
+
 // execBackend replaces this process with git-http-backend, which implements
 // the server side of git's smart HTTP protocol over the mirrors.
 func execBackend(cacheRoot string) int {
-	// git's exec path is where it installs git-http-backend and the programs
-	// that git-http-backend runs: /usr/libexec/git-core on RedHat,
-	// /usr/lib/git-core on Debian.
-	out, err := exec.Command("git", "--exec-path").Output()
+	core, err := execPath()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "git-cache-handler: git --exec-path: %v\n", err)
+		fmt.Fprintf(os.Stderr, "git-cache-handler: %v\n", err)
 		return 127
 	}
-	core := strings.TrimRight(string(out), "\n")
-
-	os.Setenv("GIT_PROJECT_ROOT", cacheRoot)
-	os.Setenv("GIT_HTTP_EXPORT_ALL", "1")
-	os.Setenv("PATH", core+":"+os.Getenv("PATH"))
+	for _, kv := range backendEnv(cacheRoot, core) {
+		k, v, _ := strings.Cut(kv, "=")
+		os.Setenv(k, v)
+	}
 
 	backend := core + "/git-http-backend"
 	err = syscall.Exec(backend, []string{backend}, os.Environ())

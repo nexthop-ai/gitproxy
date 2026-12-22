@@ -63,7 +63,10 @@ jobs:
       # alone.
       - name: go test
         run: |
-          go test -race -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/go-test.txt"
+          {
+            go test -race -count=1 -v ./...
+            GITPROXY_TEST_MODE=fastcgi go test -race -count=1 -v ./...
+          } 2>&1 | tee "$RUNNER_TEMP/go-test.txt"
           if grep -- '--- SKIP' "$RUNNER_TEMP/go-test.txt"; then
             echo "::error::tests skipped; the runner is missing git, git-http-backend or /usr/bin/git"
             exit 1
@@ -144,11 +147,16 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  # The handler as deployed, behind nginx and fcgiwrap, serving this repository
-  # from GitHub with the workflow's token. See .github/scripts/e2e.sh.
+  # The handler as deployed, behind nginx, serving this repository from GitHub
+  # with the workflow's token. See .github/scripts/e2e.sh.
   e2e:
+    name: e2e (${{ matrix.mode }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [server, fcgiwrap]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -170,7 +178,7 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends nginx fcgiwrap
 
       - name: Set up the proxy
-        run: .github/scripts/e2e.sh setup "$RUNNER_TEMP/git-cache-handler"
+        run: .github/scripts/e2e.sh setup ${{ matrix.mode }} "$RUNNER_TEMP/git-cache-handler"
 
       - name: Test
         env:

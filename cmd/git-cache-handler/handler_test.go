@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -70,6 +69,17 @@ func TestParseConfig(t *testing.T) {
 	cfg, err = parseConfig([]string{"-version"})
 	if err != nil || !cfg.showVersion {
 		t.Errorf("-version: showVersion %v, err %v", cfg.showVersion, err)
+	}
+	if _, err = parseConfig([]string{"-max-serving=0"}); err == nil {
+		t.Error("-max-serving=0 accepted")
+	}
+
+	t.Setenv(cacheRootEnv, "/env")
+	if cfg, _ = parseConfig(nil); cfg.cacheRoot != "/env" {
+		t.Errorf("cache root %q, want the environment's", cfg.cacheRoot)
+	}
+	if cfg, _ = parseConfig([]string{"-cache-root=/flag"}); cfg.cacheRoot != "/flag" {
+		t.Errorf("cache root %q, want the flag's", cfg.cacheRoot)
 	}
 }
 
@@ -258,7 +268,7 @@ func TestRunCapped(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			start := time.Now()
-			rc, timedOut, err := runCapped(exec.Command("sh", "-c", tc.script), tc.limit, 500*time.Millisecond)
+			rc, timedOut, err := runCapped(exec.Command("sh", "-c", tc.script), tc.limit, 500*time.Millisecond, nil)
 			if rc != tc.want || timedOut != tc.wantTimedOut || err != nil {
 				t.Errorf("rc %d timedOut %v err %v, want %d %v", rc, timedOut, err, tc.want, tc.wantTimedOut)
 			}
@@ -267,9 +277,30 @@ func TestRunCapped(t *testing.T) {
 			}
 		})
 	}
-	rc, _, err := runCapped(exec.Command(filepath.Join(t.TempDir(), "missing")), 0, 0)
+	rc, _, err := runCapped(exec.Command(filepath.Join(t.TempDir(), "missing")), 0, 0, nil)
 	if rc != rcNotFound || err == nil {
 		t.Errorf("missing command: rc %d err %v", rc, err)
+	}
+}
+
+func TestRunCappedAborted(t *testing.T) {
+	t.Parallel()
+	abort := make(chan struct{})
+	time.AfterFunc(200*time.Millisecond, func() { close(abort) })
+	start := time.Now()
+	for _, script := range []string{
+		// Without a cap, and with the transfer in a child, as in a clone.
+		"sleep 30 & wait",
+		// Not started once aborted.
+		"sleep 30",
+	} {
+		rc, timedOut, err := runCapped(exec.Command("sh", "-c", script), 0, 5*time.Second, abort)
+		if rc != rcTerminated || timedOut || err != nil {
+			t.Errorf("%s: rc %d timedOut %v err %v, want %d", script, rc, timedOut, err, rcTerminated)
+		}
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("took %v", d)
 	}
 }
 
@@ -303,7 +334,7 @@ func TestLockWithTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := lockWithTimeout(f, time.Second); !ok || err != nil {
+	if ok, err := lockWithTimeout(f, time.Second, nil, nil); !ok || err != nil {
 		t.Fatalf("free lock: %v %v", ok, err)
 	}
 	f.Close()
@@ -312,7 +343,7 @@ func TestLockWithTimeout(t *testing.T) {
 	g, _ := openLock(name)
 	defer g.Close()
 	start := time.Now()
-	if ok, err := lockWithTimeout(g, 300*time.Millisecond); ok || err != nil {
+	if ok, err := lockWithTimeout(g, 300*time.Millisecond, nil, nil); ok || err != nil {
 		t.Fatalf("held lock: %v %v", ok, err)
 	}
 	if d := time.Since(start); d < 300*time.Millisecond || d > 2*time.Second {
@@ -326,7 +357,7 @@ func TestLockWithTimeout(t *testing.T) {
 	time.AfterFunc(200*time.Millisecond, func() { holder.Close() })
 	h, _ := openLock(name)
 	defer h.Close()
-	if ok, err := lockWithTimeout(h, 5*time.Second); !ok || err != nil {
+	if ok, err := lockWithTimeout(h, 5*time.Second, nil, nil); !ok || err != nil {
 		t.Fatalf("released during wait: %v %v", ok, err)
 	}
 
@@ -376,7 +407,7 @@ func TestLockWithTimeoutLateLock(t *testing.T) {
 
 	g, _ := openLock(name)
 	defer g.Close()
-	if ok, err := lockWithTimeout(g, 100*time.Millisecond); ok || err != nil {
+	if ok, err := lockWithTimeout(g, 100*time.Millisecond, nil, nil); ok || err != nil {
 		t.Fatalf("lock arriving after giving up: %v %v", ok, err)
 	}
 	other, _ := openLock(name)
@@ -402,7 +433,7 @@ func TestLockWithTimeoutReusedDescriptor(t *testing.T) {
 		t.Fatal(err)
 	}
 	fd := g.Fd()
-	if ok, err := lockWithTimeout(g, 100*time.Millisecond); ok || err != nil {
+	if ok, err := lockWithTimeout(g, 100*time.Millisecond, nil, nil); ok || err != nil {
 		t.Fatalf("held lock: %v %v", ok, err)
 	}
 	g.Close()
@@ -446,11 +477,11 @@ type syslogSink struct {
 	path string
 	mu   sync.Mutex
 	msgs []string
-	pids map[string]bool
+	ids  map[string]bool
 	n    int
 }
 
-var syslogHeader = regexp.MustCompile(`(?s)^<30>[A-Z][a-z]{2} [ 0-9][0-9] \d\d:\d\d:\d\d gitproxy\[(\d+)\]: (.*)$`)
+var syslogHeader = regexp.MustCompile(`(?s)^<30>[A-Z][a-z]{2} [ 0-9][0-9] \d\d:\d\d:\d\d gitproxy\[([\d.]+)\]: (.*)$`)
 
 func newSyslogSink(t *testing.T) *syslogSink {
 	t.Helper()
@@ -462,7 +493,7 @@ func newSyslogSink(t *testing.T) *syslogSink {
 		}
 		t.Cleanup(func() { os.RemoveAll(dir) })
 	}
-	s := &syslogSink{path: filepath.Join(dir, "log.sock"), pids: map[string]bool{}}
+	s := &syslogSink{path: filepath.Join(dir, "log.sock"), ids: map[string]bool{}}
 	conn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: s.path, Net: "unixgram"})
 	if err != nil {
 		t.Fatal(err)
@@ -481,7 +512,7 @@ func newSyslogSink(t *testing.T) *syslogSink {
 			if m == nil {
 				s.msgs = append(s.msgs, "BAD HEADER: "+string(buf[:n]))
 			} else {
-				s.pids[string(m[1])] = true
+				s.ids[string(m[1])] = true
 				s.msgs = append(s.msgs, string(m[2]))
 			}
 			s.mu.Unlock()
@@ -517,7 +548,7 @@ func (s *syslogSink) reset() {
 
 func TestSyslogFormat(t *testing.T) {
 	sink := newSyslogSink(t)
-	w := openSyslog(sink.path)
+	w := openSyslog(sink.path, "42.7")
 	w.Printf("Succeeded in %d seconds, refs %d -> %d", 3, 10, 12)
 	w.Lines("fatal: one\n\nfatal: two")
 	w.Close()
@@ -525,7 +556,7 @@ func TestSyslogFormat(t *testing.T) {
 	if got := sink.messages(); strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("got %q, want %q", got, want)
 	}
-	if !sink.pids[strconv.Itoa(os.Getpid())] || len(sink.pids) != 1 {
-		t.Errorf("pids %v, want only %d", sink.pids, os.Getpid())
+	if !sink.ids["42.7"] || len(sink.ids) != 1 {
+		t.Errorf("ids %v, want only 42.7", sink.ids)
 	}
 }

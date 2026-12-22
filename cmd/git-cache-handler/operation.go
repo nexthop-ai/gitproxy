@@ -29,13 +29,16 @@ const (
 // operation clones or updates one mirror. It runs under the per-repo lock,
 // which also serializes the stamp file.
 type operation struct {
-	cfg     config
-	repo    repo
-	log     *syslogWriter
-	respond func(reply)
-	auth    string // the caller's Authorization header
-	arrival int64  // epoch ns at which the request arrived, before it queued for the lock
-	lock    *os.File
+	cfg       config
+	repo      repo
+	log       *syslogWriter
+	respond   func(reply)
+	auth      string    // the caller's Authorization header
+	waitUntil time.Time // when the request gives up waiting
+	arrival   int64     // epoch ns at which the request arrived, before it queued for the lock
+	lock      *mirrorLock
+	probing   chan struct{}   // see request
+	abort     <-chan struct{} // see request
 }
 
 // run updates the mirror, or skips that if another request's update covers
@@ -60,7 +63,7 @@ func (o *operation) run(early *probeResult) (result, string) {
 		// No wall-clock cap: a cold mirror of a large repo can take over 10
 		// minutes.
 		fetchStart := time.Now().UnixNano()
-		out, rc, _ = o.upstream(0, 0, o.withLowSpeed("clone", "--quiet", "--mirror", o.repo.url, o.repo.path)...)
+		out, rc, _ = o.upstream(0, o.cfg.updateKillAfter, o.withLowSpeed("clone", "--quiet", "--mirror", o.repo.url, o.repo.path)...)
 		if rc == 0 {
 			o.markUpdated(fetchStart)
 		}
@@ -105,10 +108,10 @@ func (o *operation) run(early *probeResult) (result, string) {
 			// which skips git's cleanup. Its update is a cold fetch of the
 			// whole repo, so it is left uncapped like a clone; capped, it
 			// would die on every attempt.
-			var limit, killAfter time.Duration
+			var limit time.Duration
 			if refsBefore > 0 {
 				capped = fmt.Sprintf("update exceeded the %ds cap", int(o.cfg.updateTimeout/time.Second))
-				limit, killAfter = o.cfg.updateTimeout, o.cfg.updateKillAfter
+				limit = o.cfg.updateTimeout
 			}
 			o.removePartialPacks("left by an earlier fetch")
 			fetched = true
@@ -117,7 +120,7 @@ func (o *operation) run(early *probeResult) (result, string) {
 			// branches) piles up here forever and gets advertised to, and
 			// requested by, every clone.
 			fetchStart := time.Now().UnixNano()
-			out, rc, timedOut = o.upstream(limit, killAfter,
+			out, rc, timedOut = o.upstream(limit, o.cfg.updateKillAfter,
 				o.withLowSpeed(o.inMirror("remote", "update", "--prune")...)...)
 			if rc == 0 {
 				o.markUpdated(fetchStart)
@@ -420,7 +423,7 @@ func (o *operation) upstream(limit, killAfter time.Duration, args ...string) (st
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	cmd.ExtraFiles = o.inheritLock()
 
-	rc, timedOut, err := runCapped(cmd, limit, killAfter)
+	rc, timedOut, err := runCapped(cmd, limit, killAfter, o.abort)
 	if err != nil {
 		buf.WriteString(err.Error())
 	}
@@ -462,7 +465,7 @@ func (o *operation) inheritLock() []*os.File {
 	if o.lock == nil {
 		return nil
 	}
-	return []*os.File{o.lock}
+	return []*os.File{o.lock.File}
 }
 
 func isDir(p string) bool {

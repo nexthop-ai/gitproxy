@@ -21,13 +21,15 @@ them to GitHub on each update and never stores them, and it answers a
 client's `info/refs` request from the cache only after GitHub has accepted
 that request with the client's credentials.
 
-gitproxy is a single CGI program, `git-cache-handler`, behind nginx and
-fcgiwrap. It only reads from upstream; pushes are not supported.
+gitproxy is a single program, `git-cache-handler`, behind nginx. It runs as a
+FastCGI server, or as a CGI program under fcgiwrap. It only reads from
+upstream; pushes are not supported.
 
 ## How a request is handled
 
 nginx passes the two requests of git's smart HTTP protocol, `info/refs` and
-`git-upload-pack`, to fcgiwrap, which runs `git-cache-handler` for each.
+`git-upload-pack`, to `git-cache-handler`: to the running server, or to
+fcgiwrap, which runs the program for each.
 
 For `GET <proxy>/github.com/<org>/<repo>/info/refs` the handler:
 
@@ -57,7 +59,8 @@ For `GET <proxy>/github.com/<org>/<repo>/info/refs` the handler:
 
    The credential check is a dry-run fetch of a ref pattern that matches
    nothing, capped at 30 s. It runs in a throwaway empty repository under
-   `$TMPDIR` (`/tmp` under fcgiwrap), never in the mirror, so it needs no lock.
+   `$TMPDIR` (`/tmp` if unset, as under fcgiwrap), never in the mirror, so it
+   needs no lock.
 
    Every upstream transfer aborts if it stays below 1000 bytes/s for 60 s, so
    a hung connection does not hold the lock.
@@ -71,7 +74,7 @@ For `GET <proxy>/github.com/<org>/<repo>/info/refs` the handler:
    to git's output, so a credential request is recognized whatever git's
    wording. A mirror that is not a git repository, or whose config cannot be
    repaired, gets a 500.
-5. Otherwise execs `git-http-backend`, which serves the request from the
+5. Otherwise runs `git-http-backend`, which serves the request from the
    mirror.
 
 A `git-upload-pack` request goes straight to `git-http-backend` without
@@ -81,16 +84,19 @@ the proxy where only trusted clients can reach it.
 
 `git-http-backend`, and the `pack-objects` it forks per clone, run with
 `pack.threads=2` and `pack.windowMemory=64m` to bound the memory each clone
-can take.
+can take. The FastCGI server also bounds how many `git-upload-pack` requests
+run at once (`-max-serving`). One that waits 300 s for its turn gets a 503.
 
 ## Requirements
 
 * Linux.
 * git, including `git-http-backend` in `git --exec-path` (part of the `git`
   package on Debian/Ubuntu and RedHat/Fedora).
-* nginx and fcgiwrap.
-* A cache directory, `/var/www/git-cache` by default, writable by the user
-  fcgiwrap runs as (`www-data` on Debian/Ubuntu).
+* nginx.
+* systemd, for the units in [`systemd/`](systemd), or another way to keep the
+  server running; or else fcgiwrap.
+* A cache directory writable by the user the handler runs as. The systemd unit
+  creates `/var/cache/gitproxy`.
 
 ## Installing
 
@@ -107,22 +113,54 @@ curl -fsSLO "$base/git-cache-handler-linux-$arch"
 curl -fsSLO "$base/SHA256SUMS"
 sha256sum --check --ignore-missing SHA256SUMS
 gh attestation verify "git-cache-handler-linux-$arch" --repo nexthop-ai/gitproxy   # optional
-sudo install -D -m 0755 "git-cache-handler-linux-$arch" /var/www/git-proxy/git-cache-handler
+sudo install -D -m 0755 "git-cache-handler-linux-$arch" /usr/bin/git-cache-handler
 ```
 
 Or build it with Go 1.22 or newer:
 
 ```sh
 go install github.com/nexthop-ai/gitproxy/cmd/git-cache-handler@latest
+sudo install -m 0755 "$(go env GOPATH)/bin/git-cache-handler" /usr/bin/git-cache-handler
 ```
 
 `git-cache-handler -version` prints the version.
 
+Then, in a checkout of the same version's tag, install the units from
+[`systemd/`](systemd). They run the server as `www-data`; on RedHat/Fedora
+change that to `nginx` in both:
+
+```sh
+sudo install -m 0644 systemd/gitproxy.socket systemd/gitproxy.service /etc/systemd/system/
+# RedHat/Fedora:
+sudo sed -i s/www-data/nginx/ /etc/systemd/system/gitproxy.socket /etc/systemd/system/gitproxy.service
+# With SELinux, let nginx connect to the server:
+sudo semodule -i selinux/gitproxy.cil
+sudo systemctl daemon-reload
+sudo systemctl enable --now gitproxy.socket
+```
+
+systemd listens on `/run/gitproxy/gitproxy.sock` and starts the server on the
+first request. Without systemd, `git-cache-handler -listen <path>` makes the
+socket itself, with mode 0660.
+
+To change settings, put [flags](#settings) in `/etc/default/gitproxy`, or
+`/etc/sysconfig/gitproxy` on RedHat/Fedora, and restart `gitproxy.service`:
+
+```sh
+GITPROXY_FLAGS="-max-serving=16 -drain-delay=30s"
+```
+
+A new binary also takes effect with a restart. See [Restarts](#restarts).
+
 ## nginx
 
-An example server block. Replace the server name and certificate paths:
+An example configuration. Replace the server name and certificate paths:
 
 ```nginx
+upstream gitproxy {
+    server unix:/run/gitproxy/gitproxy.sock;
+}
+
 server {
     listen 443 ssl;
     server_name gitproxy.example.com;
@@ -131,9 +169,22 @@ server {
     ssl_certificate_key /etc/ssl/private/gitproxy.example.com.key;
     ssl_protocols TLSv1.2 TLSv1.3;
 
-    # Health check.
+    # The FastCGI server reads DOCUMENT_URI, which fastcgi_params sets.
+    include fastcgi_params;
+    fastcgi_param HTTP_AUTHORIZATION $http_authorization;
+    # Used by fcgiwrap only.
+    fastcgi_param SCRIPT_FILENAME /usr/bin/git-cache-handler;
+    fastcgi_param PATH_INFO $uri;
+    fastcgi_param GITPROXY_CACHE_ROOT /var/cache/gitproxy;
+
     location / {
         return 200;
+    }
+
+    # Health check of the handler, not just of nginx.
+    location = /healthz {
+        fastcgi_pass gitproxy;
+        fastcgi_read_timeout 5;
     }
 
     location ~ .*/(?:info/refs|git-upload-pack)$ {
@@ -151,19 +202,14 @@ server {
         fastcgi_buffers 32 256k;
         fastcgi_buffer_size 512k;
 
-        # Debian/Ubuntu: /var/run/fcgiwrap.socket
-        # RedHat/Fedora: /run/fcgiwrap/fcgiwrap-nginx.sock
-        fastcgi_pass unix:/var/run/fcgiwrap.socket;
-        include fastcgi_params;
-        fastcgi_param HTTP_AUTHORIZATION $http_authorization;
-        fastcgi_param SCRIPT_FILENAME /var/www/git-proxy/git-cache-handler;
-        fastcgi_param PATH_INFO $uri;
-        fastcgi_param REQUEST_METHOD $request_method;
-        fastcgi_param QUERY_STRING $query_string;
+        fastcgi_pass gitproxy;
         fastcgi_intercept_errors on;
     }
 }
 ```
+
+nginx ignores the `fastcgi_param` lines of the server block in a location that
+has any of its own.
 
 The handler fetches from whatever host the first path segment names, from the
 proxy's own network and with only the caller's credentials. If the proxy can
@@ -172,25 +218,107 @@ that trust the proxy's address, restrict the location to the hosts it should
 serve, for example
 `location ~ ^/github\.com/[^/]+/[^/]+/(?:info/refs|git-upload-pack)$`.
 
-On RedHat with SELinux enforcing, nginx (`httpd_t`) may also need a policy
-module allowing it to connect to fcgiwrap's socket.
+Don't set `fastcgi_keep_conn`: an idle connection counts as a running request
+when the server [restarts](#restarts).
 
-## Defaults
+With SELinux enforcing, nginx (`httpd_t`) can connect to the server or to
+fcgiwrap only if a policy module allows it. [`selinux/gitproxy.cil`](selinux/gitproxy.cil)
+allows both.
 
-fcgiwrap runs the handler without arguments, so these defaults are what a
-deployment uses. The flags exist for tests.
+### fcgiwrap
+
+fcgiwrap runs the same binary for each request, with no server to keep
+running. To use it, change only the socket in the `upstream` block and reload
+nginx.
+
+On a new host, where the server never ran, create the cache directory too:
+`sudo install -d -o www-data -g www-data -m 0750 /var/cache/gitproxy`, or with
+`nginx` for both on RedHat/Fedora.
+
+```nginx
+upstream gitproxy {
+    # RedHat/Fedora: unix:/run/fcgiwrap/fcgiwrap-nginx.sock
+    server unix:/var/run/fcgiwrap.socket;
+}
+```
+
+`GITPROXY_CACHE_ROOT` then names the cache root; without it, that is
+`/var/www/git-cache`. fcgiwrap serves as many requests at once as it has
+processes (`-c`).
+
+Both ways lock and update the mirrors alike, so they can share a cache root,
+even at the same time, if they run as the same user.
+
+### Moving from fcgiwrap to the server
+
+1. Install the binary and the units as [above](#installing), but don't enable
+   the socket yet. Keep fcgiwrap installed.
+2. Switch nginx to the configuration above with fcgiwrap's socket in the
+   `upstream` block.
+3. Move the mirrors, or every repository is cloned from upstream again on its
+   first request. Requests fail in between, and fcgiwrap has to stop so that
+   nothing writes to them:
+
+   ```sh
+   # RedHat/Fedora: fcgiwrap@nginx.socket fcgiwrap@nginx.service
+   fcgiwrap="fcgiwrap.socket fcgiwrap.service"
+   sudo systemctl stop nginx $fcgiwrap
+   sudo mv -T /var/www/git-cache /var/cache/gitproxy
+   sudo systemctl start ${fcgiwrap% *} nginx
+   ```
+4. `sudo systemctl enable --now gitproxy.socket`, put
+   `/run/gitproxy/gitproxy.sock` in the `upstream` block and reload nginx.
+
+To go back, put fcgiwrap's socket in the `upstream` block again and reload
+nginx.
+
+## Health check
+
+`/healthz` answers 200 if the handler runs and can write to the cache root,
+and 503 if not, or during the server's `-drain-delay`. nginx answers 502 or 504
+if the handler doesn't, as while a stopping server finishes its requests. The
+check leaves upstream out, so that an outage there doesn't take every proxy
+behind a load balancer out of service.
+
+## Restarts
+
+On SIGTERM, as from `systemctl restart gitproxy.service`, the server:
+
+1. Fails `/healthz`, but still takes requests for `-drain-delay`. Behind a load
+   balancer or a virtual IP, set it to longer than it takes to notice the
+   failure and move traffic away. The default is 0.
+2. Stops taking requests and gives those running `-drain-timeout` to finish.
+   New ones wait on systemd's socket for the next server.
+3. Ends what still runs. A clone or update cut short gets a 503 and starts
+   over with the next request.
+
+If the two settings add up to more than 100 s, raise `TimeoutStopSec` in
+`gitproxy.service` to match, or systemd kills the server first.
+
+## Settings
+
+fcgiwrap runs the handler without arguments, so it uses the defaults, and the
+cache root from `GITPROXY_CACHE_ROOT`.
 
 | Setting | Default | Flag |
 |---|---|---|
-| Cache root | `/var/www/git-cache` | `-cache-root` |
+| Cache root | `$GITPROXY_CACHE_ROOT`, or `/var/www/git-cache` if unset; the systemd unit sets `/var/cache/gitproxy` | `-cache-root` |
 | Lock wait | 300 s | `-lock-wait` |
 | Update cap (existing mirror) | 120 s | `-update-timeout` |
 | SIGKILL after the update cap | 10 s | `-update-kill-after` |
 | Credential check cap | 30 s, SIGKILL 5 s later | `-probe-timeout` |
 | Stall abort | below 1000 bytes/s for 60 s | `-low-speed-time` (seconds) |
 | Syslog socket | `/dev/log` | `-syslog-socket` |
+| FastCGI socket | none: handle one CGI request | `-listen` (a path, or `systemd` for a socket from systemd) |
+| `git-upload-pack` requests served at once, and credential checks run at once (server only) | 32 | `-max-serving` |
+| Failing health checks before a shutdown (server only) | 0 | `-drain-delay` |
+| Letting requests finish in a shutdown (server only) | 60 s | `-drain-timeout` |
 | Pack limits for serving | `pack.threads=2`, `pack.windowMemory=64m` | none |
 | `Retry-After` on 503 | 30 s | none |
+
+Each `git-upload-pack` request can take 128 MiB for its delta search on top of
+the objects it reads, so size `-max-serving` by the host's memory. Two per CPU
+is a good start.
 
 The cache root also holds `<mirror>.lock` and `<mirror>.updated` next to each
 mirror.
@@ -204,7 +332,8 @@ request to `git-http-backend`:
   failing in a way not recognized, an update capped or killed, a long lock
   wait), or an internal error such as a failed lock, a failed
   credential-check setup or a local git command in the mirror that could not
-  run (failed to start or was killed). Retry later.
+  run (failed to start or was killed). Also a server at its `-max-serving`
+  limit or shutting down. Retry later.
 * 500: the mirror is broken (the cache path is not a git repository, or its
   config could not be repaired) and needs an operator.
 * 401: send credentials. Also the answer to a request without credentials for
@@ -218,10 +347,13 @@ no such repository gets a 4xx. Anything else a client sees, such as nginx's
 
 ## Logging
 
-The handler logs to syslog (`daemon.info`, tag `gitproxy`, with its pid), one
+The handler logs to syslog (`daemon.info`, tag `gitproxy`), one
 message per line, along with the output of every upstream git command but a
-passing credential check that the request's own update made moot. The lines
-to look for:
+passing credential check that the request's own update made moot. The lines of
+one request carry the same id after the tag: the pid under fcgiwrap, and
+`<pid>.<request number>` for the server. `journalctl` displays only the pid,
+but `journalctl SYSLOG_PID=<id>` finds a request's lines, and `-o json` shows
+the id. The lines to look for:
 
 * `Starting cache git clone of '<url>'` and `Updating cache git of '<url>'`
 * `Succeeded in N seconds, refs A -> B`: a ref count that stays the same for
@@ -253,6 +385,10 @@ to look for:
 * `Responding 503 for '<url>': <reason>` and
   `Responding 500 for '<url>': <reason>`
 * `Failed to acquire lock for <lock file> within 300 seconds`
+* `Waited N ms to serve '<url>'` and
+  `Waited N ms to check the credentials for '<url>'`: the server was at its
+  `-max-serving` limit. A request that gets no turn to be served logs
+  `Responding 503 for '<url>': too many requests`.
 * `Cache path '<path>' is not a git repository, refusing to serve`: typically
   a clone that was killed part-way. Remove the directory to let the next
   request clone again.
@@ -263,27 +399,29 @@ to look for:
   nothing about the mirror itself; the request gets a 503.
 * `Removed N tmp_pack files ...` and `Skipped removing tmp_pack files: gc (pid N) is running`
 
-Errors in the handler itself go to stderr as `git-cache-handler: ...`, which
-fcgiwrap passes to nginx's error log.
+Errors in the handler itself go to stderr as `git-cache-handler: ...`: the
+server's are in the journal of `gitproxy.service`, and fcgiwrap passes them to
+nginx's error log.
 
 ## Building and testing
 
 ```sh
 go build ./cmd/git-cache-handler
 go test ./...
+GITPROXY_TEST_MODE=fastcgi go test ./...
 ```
 
-The end-to-end tests run the handler as a CGI process against a local bare
-upstream with real git, `git-http-backend` and `flock(2)`. They need Linux,
-bash, git with `git-http-backend` in `git --exec-path`, and git at
+The end-to-end tests run the handler as a CGI process, or as a FastCGI server
+with `GITPROXY_TEST_MODE=fastcgi`, against a local bare upstream with real git,
+`git-http-backend` and `flock(2)`. They need Linux, bash, git with `git-http-backend` in `git --exec-path`, and git at
 `/usr/bin/git`; they skip themselves when those are missing, and `-short`
 skips them too. `go test -race ./...` needs cgo and a C compiler. CI runs
 `gofmt`, `go vet` and `go test -race` on the minimum Go version from `go.mod`
 and on the latest stable release, and fails if any test skips.
 
-CI also runs the handler as deployed, behind nginx and fcgiwrap on an Ubuntu
-runner, and clones and fetches this repository from GitHub through it with
-the workflow's token: a cold clone, an update, parallel clones that share an
+CI also runs the handler as deployed, behind nginx on an Ubuntu runner, once
+as the server and once under fcgiwrap, and clones and fetches this repository
+from GitHub through it with the workflow's token: a cold clone, an update, parallel clones that share an
 update, a fetch, and requests without credentials or with a bad token. It
 checks the responses, the refs against GitHub's and the handler's syslog
 lines. See `.github/scripts/e2e.sh`.

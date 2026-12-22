@@ -19,11 +19,11 @@ const syslogPriority = 3<<3 | 6
 type syslogWriter struct {
 	conn   net.Conn
 	stream bool
-	pid    int
+	id     string // in place of the pid
 }
 
-func openSyslog(socket string) *syslogWriter {
-	s := &syslogWriter{pid: os.Getpid()}
+func openSyslog(socket, id string) *syslogWriter {
+	s := &syslogWriter{id: id}
 	if c, err := net.Dial("unixgram", socket); err == nil {
 		s.conn = c
 	} else if c, err := net.Dial("unix", socket); err == nil {
@@ -47,7 +47,7 @@ func (s *syslogWriter) Lines(text string) {
 
 func (s *syslogWriter) send(msg string) {
 	if s.conn != nil {
-		m := fmt.Sprintf("<%d>%s gitproxy[%d]: %s", syslogPriority, time.Now().Format(time.Stamp), s.pid, msg)
+		m := fmt.Sprintf("<%d>%s gitproxy[%s]: %s", syslogPriority, time.Now().Format(time.Stamp), s.id, msg)
 		if s.stream {
 			m += "\n"
 		}
@@ -55,7 +55,7 @@ func (s *syslogWriter) send(msg string) {
 			return
 		}
 	}
-	fmt.Fprintf(os.Stderr, "gitproxy[%d]: %s\n", s.pid, msg)
+	fmt.Fprintf(os.Stderr, "gitproxy[%s]: %s\n", s.id, msg)
 }
 
 func (s *syslogWriter) Close() {
