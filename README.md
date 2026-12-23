@@ -339,6 +339,18 @@ Each `git-upload-pack` request can take 128 MiB for its delta search on top of
 the objects it reads, so size `-max-serving` by the host's memory. Two per CPU
 is a good start.
 
+The systemd unit sandboxes the server: apart from temporary files, it can write
+only to `/var/cache/gitproxy`. To keep the mirrors on another disk, mount it
+there; symbolic links, there or inside, don't work. To use another path, create
+the directory, owned by the server's user and not under `/home`, `/root` or a
+temporary directory. Set `-cache-root` to it, and allow it with
+`sudo systemctl edit gitproxy.service`:
+
+```ini
+[Service]
+ReadWritePaths=/srv/gitproxy
+```
+
 The cache root also holds `<mirror>.lock` and `<mirror>.updated` next to each
 mirror.
 
