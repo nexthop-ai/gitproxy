@@ -78,7 +78,7 @@ const defaultPath = "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbi
 const askpassEnv = "GITPROXY_ASKPASS"
 
 // askpassMarker is the line askpass writes to stderr.
-const askpassMarker = "gitproxy: upstream asked for credentials"
+const askpassMarker = "gitproxy: upstream asked for credentials" //nolint:gosec // Holds no credentials.
 
 func main() {
 	// Only upstreamCmd sets askpassEnv: a CGI request can't, and

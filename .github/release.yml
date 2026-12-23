@@ -1,0 +1,11 @@
+# Copyright Nexthop Systems Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+changelog:
+  categories:
+    - title: Changes
+      labels: ["*"]
+      exclude:
+        labels: [dependencies]
+    - title: Dependencies
+      labels: [dependencies]

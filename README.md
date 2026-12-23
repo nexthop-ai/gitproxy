@@ -96,7 +96,8 @@ can take.
 
 Download the binary for your architecture from the
 [latest release](https://github.com/nexthop-ai/gitproxy/releases/latest) and
-check it against `SHA256SUMS`:
+check it against `SHA256SUMS`. `gh attestation verify` also checks that this
+repository's workflows built the file:
 
 ```sh
 version=vX.Y.Z
@@ -105,6 +106,7 @@ base=https://github.com/nexthop-ai/gitproxy/releases/download/$version
 curl -fsSLO "$base/git-cache-handler-linux-$arch"
 curl -fsSLO "$base/SHA256SUMS"
 sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify "git-cache-handler-linux-$arch" --repo nexthop-ai/gitproxy   # optional
 sudo install -D -m 0755 "git-cache-handler-linux-$arch" /var/www/git-proxy/git-cache-handler
 ```
 
@@ -286,6 +288,11 @@ update, a fetch, and requests without credentials or with a bad token. It
 checks the responses, the refs against GitHub's and the handler's syslog
 lines. See `.github/scripts/e2e.sh`.
 
+`.github/scripts/lint.sh` runs the linters, the license header check and a scan
+for secrets as CI does. It needs a current Go and shellcheck, and gets the
+other tools at the versions in `tools/`. CI also runs `govulncheck`, which
+reports known vulnerabilities in the Go standard library.
+
 ## Releasing
 
 Push a tag:
@@ -295,10 +302,13 @@ git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
-The release workflow runs the tests, builds static `linux/amd64` and
+The tag must be on `main`. One with a suffix, such as `vX.Y.Z-rc1`, makes a
+prerelease. The release workflow runs the tests, builds static `linux/amd64` and
 `linux/arm64` binaries with the version set to the tag, and publishes a GitHub
 release with `git-cache-handler-linux-amd64`, `git-cache-handler-linux-arm64`
-and `SHA256SUMS`.
+and `SHA256SUMS`. It signs a build provenance attestation for each file. A known
+vulnerability in the Go standard library that the program's code can reach
+stops it.
 
 ## License
 
