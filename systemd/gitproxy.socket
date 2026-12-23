@@ -1,0 +1,13 @@
+[Unit]
+Description=gitproxy FastCGI socket
+
+[Socket]
+ListenStream=/run/gitproxy/gitproxy.sock
+# Whoever can connect can fetch any cached repository. nginx must be able to:
+# on RedHat its user is nginx.
+SocketUser=www-data
+SocketGroup=www-data
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

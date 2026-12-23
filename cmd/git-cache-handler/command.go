@@ -16,6 +16,8 @@ const (
 	rcTimedOut = 124 // timeout(1): the command ended after SIGTERM at the deadline
 	rcKilled   = 128 + int(syscall.SIGKILL)
 	rcNotFound = 127
+	// The command was terminated on shutdown.
+	rcTerminated = 128 + int(syscall.SIGTERM)
 )
 
 // runCapped runs cmd like `timeout --kill-after=killAfter limit cmd`: at the
@@ -26,14 +28,22 @@ const (
 // timedOut reports whether the deadline fired. The status can't tell: a
 // command killed from outside before it, e.g. by the OOM killer, also ends
 // with rcKilled, and a command may exit 124 by itself.
-func runCapped(cmd *exec.Cmd, limit, killAfter time.Duration) (rc int, timedOut bool, err error) {
-	if limit > 0 {
+//
+// Closing abort, unless it is nil, ends the command the same way, reported as
+// killed by SIGTERM.
+func runCapped(cmd *exec.Cmd, limit, killAfter time.Duration, abort <-chan struct{}) (rc int, timedOut bool, err error) {
+	select {
+	case <-abort:
+		return rcTerminated, false, nil
+	default:
+	}
+	if limit > 0 || abort != nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
 	if err := cmd.Start(); err != nil {
 		return rcNotFound, false, err
 	}
-	if limit <= 0 {
+	if limit <= 0 && abort == nil {
 		return exitStatus(cmd.Wait()), false, nil
 	}
 
@@ -41,12 +51,19 @@ func runCapped(cmd *exec.Cmd, limit, killAfter time.Duration) (rc int, timedOut 
 	go func() { done <- cmd.Wait() }()
 	pgid := cmd.Process.Pid
 
-	timer := time.NewTimer(limit)
-	defer timer.Stop()
+	var deadline <-chan time.Time
+	if limit > 0 {
+		timer := time.NewTimer(limit)
+		defer timer.Stop()
+		deadline = timer.C
+	}
+	aborted := false
 	select {
 	case err := <-done:
 		return exitStatus(err), false, nil
-	case <-timer.C:
+	case <-deadline:
+	case <-abort:
+		aborted = true
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGTERM)
 
@@ -54,12 +71,15 @@ func runCapped(cmd *exec.Cmd, limit, killAfter time.Duration) (rc int, timedOut 
 	defer kill.Stop()
 	select {
 	case <-done:
+		if aborted {
+			return rcTerminated, false, nil
+		}
 		return rcTimedOut, true, nil
 	case <-kill.C:
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	<-done
-	return rcKilled, true, nil
+	return rcKilled, !aborted, nil
 }
 
 // exitStatus converts the result of cmd.Wait to a shell's $?.

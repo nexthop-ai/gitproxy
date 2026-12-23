@@ -34,6 +34,14 @@ func (r reply) writeCGI(w io.Writer) {
 	io.WriteString(w, s+"\n"+r.body)
 }
 
+func (r reply) writeHTTP(w http.ResponseWriter) {
+	for _, h := range r.header {
+		w.Header().Set(h[0], h[1])
+	}
+	w.WriteHeader(r.status)
+	io.WriteString(w, r.body)
+}
+
 func unauthorized() reply {
 	return reply{http.StatusUnauthorized, [][2]string{
 		{"Content-Type", "text/html"},

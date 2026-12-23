@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -82,6 +83,12 @@ func (o *operation) probeCause(p probeResult) string {
 // without one.
 func (o *operation) probe() probeResult {
 	start := time.Now()
+	if o.probing != nil {
+		if err := o.startProbing(); err != nil {
+			return probeResult{rc: 1, elapsed: time.Since(start), err: err}
+		}
+		defer func() { <-o.probing }()
+	}
 	// Under fcgiwrap TMPDIR is unset, so this is /tmp: never inside the cache
 	// root, where a request path could name it.
 	dir, err := os.MkdirTemp("", "gitproxy-probe-")
@@ -103,7 +110,7 @@ func (o *operation) probe() probeResult {
 		"refs/heads/gitproxy-probe-*:refs/gitproxy-probe/*")...)
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
-	rc, timedOut, err := runCapped(cmd, o.cfg.probeTimeout, o.cfg.probeKillAfter)
+	rc, timedOut, err := runCapped(cmd, o.cfg.probeTimeout, o.cfg.probeKillAfter, o.abort)
 	if err != nil {
 		// git never ran, e.g. fork failed with EAGAIN: a local fault, not a
 		// refusal.
@@ -114,5 +121,28 @@ func (o *operation) probe() probeResult {
 		rc:       rc,
 		timedOut: timedOut,
 		elapsed:  time.Since(start),
+	}
+}
+
+// startProbing takes one of the slots that bound a server's concurrent checks.
+// Like the wait for the lock, it gives up lockWait after the request arrived.
+func (o *operation) startProbing() error {
+	// First without waiting: a check after the lock wait may have no time left.
+	select {
+	case o.probing <- struct{}{}:
+		return nil
+	default:
+	}
+	start := time.Now()
+	timer := time.NewTimer(time.Until(o.waitUntil))
+	defer timer.Stop()
+	select {
+	case o.probing <- struct{}{}:
+		o.log.Printf("Waited %d ms to check the credentials for '%s'", time.Since(start).Milliseconds(), o.repo.url)
+		return nil
+	case <-timer.C:
+		return errors.New("too many credential checks")
+	case <-o.abort:
+		return errStopping
 	}
 }

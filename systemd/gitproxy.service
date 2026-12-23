@@ -1,0 +1,25 @@
+[Unit]
+Description=gitproxy, a caching proxy for git clones
+Requires=gitproxy.socket
+After=network-online.target gitproxy.socket
+Wants=network-online.target
+# Keep trying: giving up would also fail the socket, until someone resets it.
+StartLimitIntervalSec=0
+
+[Service]
+# GITPROXY_FLAGS holds more flags, e.g. -max-serving=16.
+Environment=GITPROXY_FLAGS=
+EnvironmentFile=-/etc/default/gitproxy
+EnvironmentFile=-/etc/sysconfig/gitproxy
+ExecStart=/usr/bin/git-cache-handler -listen systemd -cache-root /var/cache/gitproxy $GITPROXY_FLAGS
+User=www-data
+Group=www-data
+CacheDirectory=gitproxy
+CacheDirectoryMode=0750
+# SIGTERM goes to the server alone, which lets requests finish: see
+# -drain-delay and -drain-timeout. What is left when it exits is killed.
+KillMode=mixed
+# Must exceed the drain delay plus the drain timeout plus 15 s.
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=1
