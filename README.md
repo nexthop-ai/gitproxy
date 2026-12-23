@@ -82,10 +82,12 @@ contacting upstream. It is not authenticated by the handler: anyone who can
 reach the proxy and knows a cached repository's path can fetch from it. Run
 the proxy where only trusted clients can reach it.
 
-`git-http-backend`, and the `pack-objects` it forks per clone, run with
-`pack.threads=2` and `pack.windowMemory=64m` to bound the memory each clone
-can take. The FastCGI server also bounds how many `git-upload-pack` requests
-run at once (`-max-serving`). One that waits 300 s for its turn gets a 503.
+Every git command runs with `pack.threads=2` and `pack.windowMemory=64m`, to
+bound the memory that building or indexing a pack can take. The FastCGI server
+also bounds how many `git-upload-pack` requests (`-max-serving`), and how many
+clones and updates from upstream (`-max-updates`), run at once. A request that
+waits 300 s for its turn gets a 503. For a clone or update, those 300 s include
+the wait for the lock.
 
 ## Requirements
 
@@ -330,14 +332,17 @@ cache root from `GITPROXY_CACHE_ROOT`.
 | Syslog socket | `/dev/log` | `-syslog-socket` |
 | FastCGI socket | none: handle one CGI request | `-listen` (a path, or `systemd` for a socket from systemd) |
 | `git-upload-pack` requests served at once, and credential checks run at once (server only) | 32 | `-max-serving` |
+| Clones and updates from upstream run at once (server only) | 32 | `-max-updates` |
 | Failing health checks before a shutdown (server only) | 0 | `-drain-delay` |
 | Letting requests finish in a shutdown (server only) | 60 s | `-drain-timeout` |
-| Pack limits for serving | `pack.threads=2`, `pack.windowMemory=64m` | none |
+| Pack limits | `pack.threads=2`, `pack.windowMemory=64m` | none |
 | `Retry-After` on 503 | 30 s | none |
 
 Each `git-upload-pack` request can take 128 MiB for its delta search on top of
 the objects it reads, so size `-max-serving` by the host's memory. Two per CPU
-is a good start.
+is a good start. Clones and updates take memory on top of that, so lower
+`-max-updates` too on a small host. Clones have no time cap: while slow ones
+hold every slot, `info/refs` requests for other repositories wait, cached or not.
 
 The systemd unit sandboxes the server: apart from temporary files, it can write
 only to `/var/cache/gitproxy`. To keep the mirrors on another disk, mount it
@@ -364,7 +369,7 @@ request to `git-http-backend`:
   wait), or an internal error such as a failed lock, a failed
   credential-check setup or a local git command in the mirror that could not
   run (failed to start or was killed). Also a server at its `-max-serving`
-  limit or shutting down. Retry later.
+  or `-max-updates` limit, or shutting down. Retry later.
 * 500: the mirror is broken (the cache path is not a git repository, or its
   config could not be repaired) and needs an operator.
 * 401: send credentials. Also the answer to a request without credentials for
@@ -420,6 +425,9 @@ the id. The lines to look for:
   `Waited N ms to check the credentials for '<url>'`: the server was at its
   `-max-serving` limit. A request that gets no turn to be served logs
   `Responding 503 for '<url>': too many requests`.
+* `Waited N ms to update '<url>'`: the server was at its `-max-updates` limit.
+  A request that gets no turn logs
+  `Responding 503 for '<url>': too many clones and updates`.
 * `Cache path '<path>' is not a git repository, refusing to serve`: typically
   a clone that was killed part-way. Remove the directory to let the next
   request clone again.

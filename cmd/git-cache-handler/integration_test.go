@@ -504,9 +504,9 @@ func TestUpstreamGitUntranslated(t *testing.T) {
 		name, gitConfigCount string
 		env                  []string
 	}{
-		// Without credentials git inherits the pack limits.
+		// The pack limits, and the credentials.
 		{"anonymous", "2", nil},
-		{"authenticated", "1", []string{authHeader}},
+		{"authenticated", "3", []string{authHeader}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

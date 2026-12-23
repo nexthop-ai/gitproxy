@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -38,6 +39,7 @@ type operation struct {
 	arrival   int64     // epoch ns at which the request arrived, before it queued for the lock
 	lock      *mirrorLock
 	probing   chan struct{}   // see request
+	updating  chan struct{}   // see request
 	abort     <-chan struct{} // see request
 }
 
@@ -46,7 +48,7 @@ type operation struct {
 // any; an update makes it moot. For a 503 or 500 it also returns the reason
 // to give.
 func (o *operation) run(early *probeResult) (result, string) {
-	start := time.Now()
+	var start time.Time
 	refsBefore := 0
 	var rc int
 	var out string
@@ -59,6 +61,11 @@ func (o *operation) run(early *probeResult) (result, string) {
 	fetched := false
 
 	if !isDir(o.repo.path) {
+		if err := o.startUpdating(); err != nil {
+			return resultUnavailable, err.Error()
+		}
+		defer o.endUpdating()
+		start = time.Now()
 		o.log.Printf("Starting cache git clone of '%s'", o.repo.url)
 		// No wall-clock cap: a cold mirror of a large repo can take over 10
 		// minutes.
@@ -103,6 +110,11 @@ func (o *operation) run(early *probeResult) (result, string) {
 		refsBefore = o.countRefs()
 
 		if rc == 0 {
+			if err := o.startUpdating(); err != nil {
+				return resultUnavailable, err.Error()
+			}
+			defer o.endUpdating()
+			start = time.Now()
 			o.log.Printf("Updating cache git of '%s'", o.repo.url)
 			// A mirror without refs is typically a clone killed by SIGKILL,
 			// which skips git's cleanup. Its update is a cold fetch of the
@@ -147,6 +159,29 @@ func (o *operation) run(early *probeResult) (result, string) {
 	// the same count for weeks while upstream moves is otherwise invisible.
 	o.log.Printf("Succeeded in %d seconds, refs %d -> %d", secs, refsBefore, o.countRefs())
 	return resultServe, ""
+}
+
+// startUpdating takes one of the slots that bound a server's concurrent clones
+// and updates. The wait counts against the lock wait, so that nginx doesn't
+// give up first.
+func (o *operation) startUpdating() error {
+	if o.updating == nil {
+		return nil
+	}
+	waited, err := takeSlot(o.updating, o.waitUntil, o.abort)
+	if err == errNoSlot {
+		return errors.New("too many clones and updates")
+	}
+	if err == nil && waited > 0 {
+		o.log.Printf("Waited %d ms to update '%s'", waited.Milliseconds(), o.repo.url)
+	}
+	return err
+}
+
+func (o *operation) endUpdating() {
+	if o.updating != nil {
+		<-o.updating
+	}
 }
 
 // skip serves a request whose update another one already covered, provided
@@ -449,12 +484,12 @@ func (o *operation) upstreamCmd(args ...string) *exec.Cmd {
 	if o.auth != "" {
 		// Passes the caller's Authorization to GitHub without persisting it.
 		// Env is readable only by this uid, unlike argv (via /proc) or the
-		// repo config (on disk). For these commands this replaces the
-		// pack-limit GIT_CONFIG_* entries.
+		// repo config (on disk). It goes after the entries of setPackLimits.
+		n, _ := strconv.Atoi(os.Getenv("GIT_CONFIG_COUNT"))
 		cmd.Env = append(cmd.Env,
-			"GIT_CONFIG_COUNT=1",
-			"GIT_CONFIG_KEY_0=http.extraHeader",
-			"GIT_CONFIG_VALUE_0=Authorization: "+o.auth)
+			fmt.Sprintf("GIT_CONFIG_COUNT=%d", n+1),
+			fmt.Sprintf("GIT_CONFIG_KEY_%d=http.extraHeader", n),
+			fmt.Sprintf("GIT_CONFIG_VALUE_%d=Authorization: %s", n, o.auth))
 	}
 	return cmd
 }
