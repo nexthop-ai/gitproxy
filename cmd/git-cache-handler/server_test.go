@@ -262,6 +262,48 @@ func TestServerLimitsChecks(t *testing.T) {
 	f.expectLogged(`failed: could not set up the credential check \(too many credential checks\), waiting anyway$`)
 }
 
+// Slots for clones and updates are shared by all repositories. Holding them
+// doesn't keep cached packs from being served.
+func TestServerLimitsUpdates(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.warm()
+	f.git("clone", "-q", "--bare", f.upstream, filepath.Join(filepath.Dir(f.upstream), "r2.git"))
+	f.sink.reset()
+	s := f.startServer([]string{"SLOW_UPDATE=2", f.fakeCore("echo served")}, "-max-updates=1")
+	update := make(chan string, 1)
+	go func() { update <- s.request("/github.com/o/r.git/info/refs", nil, nil) }()
+	time.Sleep(500 * time.Millisecond)
+	start := time.Now()
+	if out := s.request(uploadPack, nil, nil); !strings.HasSuffix(out, "served\n") || time.Since(start) > time.Second {
+		t.Errorf("pack held up by an update: %v, %q", time.Since(start), out)
+	}
+	if out := s.request("/github.com/o/r2.git/info/refs", nil, nil); !strings.HasSuffix(out, "served\n") {
+		t.Errorf("clone after waiting: %q", out)
+	}
+	if out := <-update; !strings.HasSuffix(out, "served\n") {
+		t.Errorf("update: %q", out)
+	}
+	f.expectLogged(`^Waited \d{3,4} ms to update 'https://github.com/o/r2.git'$`)
+}
+
+func TestServerRefusesUpdates(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.warm()
+	s := f.startServer([]string{"SLOW_UPDATE=2"}, "-max-updates=1", "-lock-wait=500ms")
+	update := make(chan string, 1)
+	go func() { update <- s.request("/github.com/o/r.git/info/refs", nil, nil) }()
+	time.Sleep(500 * time.Millisecond)
+	if out := s.request("/github.com/o/r2.git/info/refs", nil, nil); !strings.HasPrefix(out, "Status: 503 ") {
+		t.Errorf("got %q, want 503", out)
+	}
+	f.expectLogged(`^Responding 503 for 'https://github.com/o/r2.git': too many clones and updates$`)
+	if out := <-update; !strings.HasPrefix(out, "Status: 200 ") {
+		t.Errorf("update: %q", out)
+	}
+}
+
 func TestServerDrains(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)

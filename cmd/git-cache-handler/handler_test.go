@@ -73,6 +73,9 @@ func TestParseConfig(t *testing.T) {
 	if _, err = parseConfig([]string{"-max-serving=0"}); err == nil {
 		t.Error("-max-serving=0 accepted")
 	}
+	if _, err = parseConfig([]string{"-max-updates=0"}); err == nil {
+		t.Error("-max-updates=0 accepted")
+	}
 
 	t.Setenv(cacheRootEnv, "/env")
 	if cfg, _ = parseConfig(nil); cfg.cacheRoot != "/env" {

@@ -25,11 +25,12 @@ import (
 
 // server handles requests as a FastCGI server, many at a time in one process.
 type server struct {
-	cfg     config
-	core    string        // git's exec path
-	serving chan struct{} // holds an element per request git-http-backend builds a pack for
-	probing chan struct{} // holds an element per running credential check
-	gates   sync.Map      // lock file name to its chan struct{}; see mirrorLock
+	cfg      config
+	core     string        // git's exec path
+	serving  chan struct{} // holds an element per request git-http-backend builds a pack for
+	probing  chan struct{} // holds an element per running credential check
+	updating chan struct{} // holds an element per running clone or update
+	gates    sync.Map      // lock file name to its chan struct{}; see mirrorLock
 
 	stopping atomic.Bool   // health checks fail
 	abort    chan struct{} // closed to end upstream git commands and waits
@@ -47,11 +48,12 @@ func newServer(cfg config) (*server, error) {
 		return nil, err
 	}
 	return &server{
-		cfg:     cfg,
-		core:    core,
-		serving: make(chan struct{}, cfg.maxServing),
-		probing: make(chan struct{}, cfg.maxServing),
-		abort:   make(chan struct{}),
+		cfg:      cfg,
+		core:     core,
+		serving:  make(chan struct{}, cfg.maxServing),
+		probing:  make(chan struct{}, cfg.maxServing),
+		updating: make(chan struct{}, cfg.maxUpdates),
+		abort:    make(chan struct{}),
 	}, nil
 }
 
@@ -230,7 +232,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isInfoRefs(path) {
 		log := s.openLog()
 		defer log.Close()
-		req := request{pathInfo: path, auth: r.Header.Get("Authorization"), gate: s.gate, probing: s.probing, abort: s.abort}
+		req := request{pathInfo: path, auth: r.Header.Get("Authorization"), gate: s.gate, probing: s.probing, updating: s.updating, abort: s.abort}
 		if !refresh(s.cfg, req, log, respond) {
 			return
 		}
@@ -277,25 +279,18 @@ func (s *server) gate(lockFile string) chan struct{} {
 // building packs. It gives up when nginx is about to. Only a request that has
 // to wait is logged.
 func (s *server) startServing(url string) error {
-	select {
-	case s.serving <- struct{}{}:
+	waited, err := takeSlot(s.serving, time.Now().Add(s.cfg.lockWait), s.abort)
+	if err == nil && waited == 0 {
 		return nil
-	default:
 	}
 	log := s.openLog()
 	defer log.Close()
-	start := time.Now()
-	timer := time.NewTimer(s.cfg.lockWait)
-	defer timer.Stop()
-	var err error
-	select {
-	case s.serving <- struct{}{}:
-		log.Printf("Waited %d ms to serve '%s'", time.Since(start).Milliseconds(), url)
+	if err == nil {
+		log.Printf("Waited %d ms to serve '%s'", waited.Milliseconds(), url)
 		return nil
-	case <-timer.C:
+	}
+	if err == errNoSlot {
 		err = errors.New("too many requests")
-	case <-s.abort:
-		err = errStopping
 	}
 	log.Printf("Responding 503 for '%s': %v", url, err)
 	return err

@@ -127,22 +127,12 @@ func (o *operation) probe() probeResult {
 // startProbing takes one of the slots that bound a server's concurrent checks.
 // Like the wait for the lock, it gives up lockWait after the request arrived.
 func (o *operation) startProbing() error {
-	// First without waiting: a check after the lock wait may have no time left.
-	select {
-	case o.probing <- struct{}{}:
-		return nil
-	default:
-	}
-	start := time.Now()
-	timer := time.NewTimer(time.Until(o.waitUntil))
-	defer timer.Stop()
-	select {
-	case o.probing <- struct{}{}:
-		o.log.Printf("Waited %d ms to check the credentials for '%s'", time.Since(start).Milliseconds(), o.repo.url)
-		return nil
-	case <-timer.C:
+	waited, err := takeSlot(o.probing, o.waitUntil, o.abort)
+	if err == errNoSlot {
 		return errors.New("too many credential checks")
-	case <-o.abort:
-		return errStopping
 	}
+	if err == nil && waited > 0 {
+		o.log.Printf("Waited %d ms to check the credentials for '%s'", waited.Milliseconds(), o.repo.url)
+	}
+	return err
 }

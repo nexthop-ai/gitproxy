@@ -34,6 +34,7 @@ type config struct {
 	syslogSocket    string
 	listen          string // empty: handle one CGI request
 	maxServing      int
+	maxUpdates      int
 	drainDelay      time.Duration
 	drainTimeout    time.Duration
 	showVersion     bool
@@ -60,8 +61,10 @@ func defaultConfig() config {
 		lowSpeedLimit: 1000,
 		lowSpeedTime:  60,
 		syslogSocket:  "/dev/log",
-		// Bounds the memory of concurrent pack-objects; see setPackLimits.
+		// These bound the memory of concurrent pack-objects and index-pack; see
+		// setPackLimits.
 		maxServing:   32,
+		maxUpdates:   32,
 		drainTimeout: 60 * time.Second,
 	}
 }
@@ -143,14 +146,15 @@ func parseConfig(args []string) (config, error) {
 	fs.StringVar(&cfg.syslogSocket, "syslog-socket", cfg.syslogSocket, "local syslog socket")
 	fs.StringVar(&cfg.listen, "listen", "", "run as a FastCGI server on this Unix socket, or on the one passed by systemd if \"systemd\"")
 	fs.IntVar(&cfg.maxServing, "max-serving", cfg.maxServing, "FastCGI server: git-upload-pack requests served at a time, and credential checks run at a time")
+	fs.IntVar(&cfg.maxUpdates, "max-updates", cfg.maxUpdates, "FastCGI server: clones and updates run at a time")
 	fs.DurationVar(&cfg.drainDelay, "drain-delay", cfg.drainDelay, "FastCGI server: on SIGTERM, how long to fail health checks but still take new requests")
 	fs.DurationVar(&cfg.drainTimeout, "drain-timeout", cfg.drainTimeout, "FastCGI server: how long running requests then get to finish")
 	fs.BoolVar(&cfg.showVersion, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
-	if cfg.maxServing < 1 {
-		err := errors.New("-max-serving must be at least 1")
+	if cfg.maxServing < 1 || cfg.maxUpdates < 1 {
+		err := errors.New("-max-serving and -max-updates must be at least 1")
 		fmt.Fprintf(os.Stderr, "git-cache-handler: %v\n", err)
 		return cfg, err
 	}
@@ -187,9 +191,10 @@ func run(cfg config, stdout io.Writer) int {
 }
 
 // setPackLimits caps the memory of the pack-objects that git-http-backend
-// forks per clone. CI checkouts are shallow, which defeats reachability
-// bitmaps and forces a full delta search; with pack.windowMemory unset that
-// can take ~1.9GiB RSS each, and a burst of them can OOM-kill the host.
+// forks per clone, and the threads of index-pack in an upstream clone or
+// update. CI checkouts are shallow, which defeats reachability bitmaps and
+// forces a full delta search; with pack.windowMemory unset that can take
+// ~1.9GiB RSS each, and a burst of them can OOM-kill the host.
 // windowMemory is a PER THREAD budget, so the delta-search footprint is
 // threads * windowMemory.
 //
@@ -211,9 +216,10 @@ type request struct {
 	auth     string // Authorization header, empty if none
 
 	// Shared by the requests of a server, nil for CGI.
-	gate    func(lockFile string) chan struct{} // see mirrorLock
-	probing chan struct{}                       // holds an element per running credential check
-	abort   <-chan struct{}                     // closed to end upstream git commands and waits
+	gate     func(lockFile string) chan struct{} // see mirrorLock
+	probing  chan struct{}                       // holds an element per running credential check
+	updating chan struct{}                       // holds an element per running clone or update
+	abort    <-chan struct{}                     // closed to end upstream git commands and waits
 }
 
 // refresh brings the mirror up to date for an info/refs request. It reports
@@ -274,6 +280,7 @@ func refresh(cfg config, req request, log *syslogWriter, respond func(reply)) (s
 		waitUntil: arrivedAt.Add(cfg.lockWait),
 		arrival:   arrival,
 		probing:   req.probing,
+		updating:  req.updating,
 		abort:     req.abort,
 	}
 
