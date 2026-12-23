@@ -9,10 +9,20 @@ on:
 permissions:
   contents: read
 
+# Unlike the default shell, bash named here fails a pipeline if any part fails.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: test (Go ${{ matrix.name }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -53,28 +63,56 @@ jobs:
       # alone.
       - name: go test
         run: |
-          set -o pipefail
           go test -race -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/go-test.txt"
           if grep -- '--- SKIP' "$RUNNER_TEMP/go-test.txt"; then
             echo "::error::tests skipped; the runner is missing git, git-http-backend or /usr/bin/git"
             exit 1
           fi
 
-  # Every Go and shell file opens with the project's copyright and SPDX
-  # identifier, after only a #! line. NOTICE carries the dated notice.
-  license-headers:
+  lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The secret scan reads the history.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: tools/*/go.sum
+
+      - name: Lint
+        run: .github/scripts/lint.sh
+
+  # Not in Merge Status: a new advisory about the standard library is no fault
+  # of the change it shows up on. It does stop a release.
+  vulnerabilities:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Check headers
-        run: .github/scripts/license-headers.sh
+      # The release that the build job compiles with.
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: tools/govulncheck/go.sum
+
+      - name: govulncheck
+        run: go tool -modfile=tools/govulncheck/go.mod govulncheck ./...
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -145,3 +183,20 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: .github/scripts/e2e.sh dump
+
+  # One check for the branch ruleset to require. A skipped or canceled job
+  # fails it.
+  merge-status:
+    name: Merge Status
+    if: always()
+    needs: [test, lint, build, e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check the other jobs
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS"
+          jq -e 'all(.[]; .result == "success")' <<<"$RESULTS"

@@ -1,0 +1,58 @@
+# Copyright Nexthop Systems Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+version: "2"
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - gosec
+    - govet
+    - ineffassign
+    - revive
+    - staticcheck
+    - unused
+  settings:
+    errcheck:
+      exclude-functions:
+        - (io.Closer).Close
+        - (net.Conn).Close
+        - (net.Listener).Close
+        - (*os.File).Close
+        - (*os.File).Write
+        - (*os.File).WriteString
+        - io.WriteString
+        - os.RemoveAll
+        - os.Setenv
+        - os.Unsetenv
+    gosec:
+      excludes:
+        # errcheck reports these.
+        - G104
+        # The program's job is to run git on paths it works out from the
+        # request, with the umask deciding who can read the cache.
+        - G204
+        - G301
+        - G302
+        - G304
+        - G306
+        # About Go before 1.6.3.
+        - G504
+    revive:
+      rules:
+        - name: exported
+          disabled: true
+        - name: package-comments
+          disabled: true
+  exclusions:
+    rules:
+      - path: _test\.go$
+        linters: [errcheck, gosec]
+      # A receive from a channel of errors, to wait for the sender.
+      - linters: [errcheck]
+        source: '^\s*(case )?<-'

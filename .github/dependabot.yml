@@ -1,0 +1,21 @@
+# Copyright Nexthop Systems Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # The program has no dependencies; these are CI's tools.
+  - package-ecosystem: gomod
+    directories: ["/tools/*"]
+    schedule:
+      interval: weekly
+    groups:
+      tools:
+        patterns: ["*"]
