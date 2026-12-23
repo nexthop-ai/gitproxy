@@ -130,17 +130,26 @@ jobs:
           go-version: stable
           cache: false
 
+      - name: Set up Bazel
+        uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+
+      - name: Install rpmbuild
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends rpm
+
       - name: Build
         run: |
-          version=$(git describe --tags --always --dirty)
-          for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
-              -ldflags "-s -w -X main.version=$version" \
-              -o "dist/git-cache-handler-linux-$arch" ./cmd/git-cache-handler
-          done
+          # For a release, exactly its tag: the commit can have several.
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version=$GITHUB_REF_NAME
+          else
+            version=$(git describe --tags --always --dirty)
+          fi
+          packaging/build.sh "$version"
           ./dist/git-cache-handler-linux-amd64 -version
 
-      - name: Upload binaries
+      - name: Upload binaries and packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: git-cache-handler
@@ -151,26 +160,28 @@ jobs:
   # with the workflow's token. See .github/scripts/e2e.sh.
   e2e:
     name: e2e (${{ matrix.mode }})
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        mode: [server, fcgiwrap]
+        include:
+          - mode: server
+            file: gitproxy_*_amd64.deb
+          - mode: fcgiwrap
+            file: git-cache-handler-linux-amd64
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - name: Download the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          go-version: stable
-          cache: false
-
-      - name: Build
-        run: CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/git-cache-handler" ./cmd/git-cache-handler
+          name: git-cache-handler
+          path: dist/
 
       - name: Install nginx and fcgiwrap
         run: |
@@ -178,7 +189,7 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends nginx fcgiwrap
 
       - name: Set up the proxy
-        run: .github/scripts/e2e.sh setup ${{ matrix.mode }} "$RUNNER_TEMP/git-cache-handler"
+        run: .github/scripts/e2e.sh setup ${{ matrix.mode }} dist/${{ matrix.file }}
 
       - name: Test
         env:

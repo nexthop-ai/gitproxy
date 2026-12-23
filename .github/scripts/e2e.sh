@@ -8,7 +8,8 @@
 # GitHub. Written for a GitHub Actions Ubuntu runner: it uses sudo, apt's nginx
 # and fcgiwrap, systemd and the journal.
 #
-#   e2e.sh setup <server|fcgiwrap> <binary>
+#   e2e.sh setup server <package>
+#   e2e.sh setup fcgiwrap <binary>
 #                          install the handler, configure and start nginx and
 #                          the handler's server or fcgiwrap
 #   e2e.sh test            run the checks; needs GITHUB_TOKEN and
@@ -95,9 +96,13 @@ $(sed '1,/^}$/d' <<<"$fence")"
 }
 
 setup() {
-	local mode=$1 binary=$2 i units
+	local mode=$1 file=$2 i units
 
-	sudo install -D -m 0755 "$binary" "$HANDLER"
+	if [ "$mode" = server ]; then
+		sudo dpkg -i "$file"
+	else
+		sudo install -D -m 0755 "$file" "$HANDLER"
+	fi
 	"$HANDLER" -version
 
 	readme_conf "$mode"
@@ -111,8 +116,6 @@ setup() {
 
 	if [ "$mode" = server ]; then
 		units="gitproxy.socket"
-		sudo install -m 0644 "$(dirname "$0")"/../../systemd/gitproxy.{socket,service} /etc/systemd/system/
-		sudo systemctl daemon-reload
 	else
 		units="fcgiwrap.socket fcgiwrap.service"
 		sudo install -d -o "$WEB_USER" -g "$WEB_USER" -m 0750 "$CACHE_ROOT"

@@ -100,19 +100,47 @@ run at once (`-max-serving`). One that waits 300 s for its turn gets a 503.
 
 ## Installing
 
-Download the binary for your architecture from the
-[latest release](https://github.com/nexthop-ai/gitproxy/releases/latest) and
-check it against `SHA256SUMS`. `gh attestation verify` also checks that this
+Each [release](https://github.com/nexthop-ai/gitproxy/releases/latest) has an
+RPM, a Debian package and a bare binary for amd64 and arm64, and `SHA256SUMS`
+to check them against. `gh attestation verify` also checks that this
 repository's workflows built the file:
 
 ```sh
-version=vX.Y.Z
-arch=amd64  # or arm64
-base=https://github.com/nexthop-ai/gitproxy/releases/download/$version
-curl -fsSLO "$base/git-cache-handler-linux-$arch"
+version=X.Y.Z
+base=https://github.com/nexthop-ai/gitproxy/releases/download/v$version
+# or .aarch64.rpm, or gitproxy_${version}_amd64.deb or _arm64.deb
+file=gitproxy-$version-1.x86_64.rpm
+curl -fsSLO "$base/$file"
 curl -fsSLO "$base/SHA256SUMS"
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify "git-cache-handler-linux-$arch" --repo nexthop-ai/gitproxy   # optional
+gh attestation verify "$file" --repo nexthop-ai/gitproxy   # optional
+sudo dnf install "./$file"           # or apt install
+sudo systemctl enable --now gitproxy.socket
+```
+
+The packages hold the binary, the systemd units, a settings file and, in the
+RPM, the SELinux policy module. Installing one starts nothing. Upgrading keeps
+the settings, and [restarts](#restarts) the server if it runs. If you installed
+the units [without a package](#without-a-package) before, delete them from
+`/etc/systemd/system`, where they override the package's, and run
+`sudo systemctl daemon-reload`.
+
+systemd listens on `/run/gitproxy/gitproxy.sock` and starts the server on the
+first request. To change settings, put [flags](#settings) in
+`/etc/sysconfig/gitproxy`, or `/etc/default/gitproxy` on Debian, and restart
+`gitproxy.service`:
+
+```sh
+GITPROXY_FLAGS="-max-serving=16 -drain-delay=30s"
+```
+
+### Without a package
+
+Download `git-cache-handler-linux-amd64` or `-arm64` the same way and install
+it:
+
+```sh
+arch=amd64
 sudo install -D -m 0755 "git-cache-handler-linux-$arch" /usr/bin/git-cache-handler
 ```
 
@@ -139,18 +167,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now gitproxy.socket
 ```
 
-systemd listens on `/run/gitproxy/gitproxy.sock` and starts the server on the
-first request. Without systemd, `git-cache-handler -listen <path>` makes the
-socket itself, with mode 0660.
-
-To change settings, put [flags](#settings) in `/etc/default/gitproxy`, or
-`/etc/sysconfig/gitproxy` on RedHat/Fedora, and restart `gitproxy.service`:
-
-```sh
-GITPROXY_FLAGS="-max-serving=16 -drain-delay=30s"
-```
-
-A new binary also takes effect with a restart. See [Restarts](#restarts).
+A new binary takes effect with a restart of `gitproxy.service`. Without
+systemd, `git-cache-handler -listen <path>` makes the socket itself, with mode
+0660.
 
 ## nginx
 
@@ -222,8 +241,8 @@ Don't set `fastcgi_keep_conn`: an idle connection counts as a running request
 when the server [restarts](#restarts).
 
 With SELinux enforcing, nginx (`httpd_t`) can connect to the server or to
-fcgiwrap only if a policy module allows it. [`selinux/gitproxy.cil`](selinux/gitproxy.cil)
-allows both.
+fcgiwrap only if a policy module allows it. [`selinux/gitproxy.cil`](selinux/gitproxy.cil),
+which the RPM installs, allows both.
 
 ### fcgiwrap
 
@@ -251,7 +270,7 @@ even at the same time, if they run as the same user.
 
 ### Moving from fcgiwrap to the server
 
-1. Install the binary and the units as [above](#installing), but don't enable
+1. Install the package, or the binary and the units, as [above](#installing), but don't enable
    the socket yet. Keep fcgiwrap installed.
 2. Switch nginx to the configuration above with fcgiwrap's socket in the
    `upstream` block.
@@ -442,11 +461,15 @@ git push origin vX.Y.Z
 
 The tag must be on `main`. One with a suffix, such as `vX.Y.Z-rc1`, makes a
 prerelease. The release workflow runs the tests, builds static `linux/amd64` and
-`linux/arm64` binaries with the version set to the tag, and publishes a GitHub
-release with `git-cache-handler-linux-amd64`, `git-cache-handler-linux-arm64`
-and `SHA256SUMS`. It signs a build provenance attestation for each file. A known
+`linux/arm64` binaries with the version set to the tag, packages them as RPMs
+and Debian packages, and publishes a GitHub release with all of them and
+`SHA256SUMS`. It signs a build provenance attestation for each file. A known
 vulnerability in the Go standard library that the program's code can reach
 stops it.
+
+`packaging/build.sh <version>` builds the same files in `dist/`. It needs Go,
+Bazel and `rpmbuild`. Bazel only makes the packages; `go build` needs none of
+it.
 
 ## License
 

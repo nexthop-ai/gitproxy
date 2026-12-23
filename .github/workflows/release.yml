@@ -50,32 +50,26 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The files that the ci job built and tested.
+      - name: Download the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
+          name: git-cache-handler
+          path: dist/
 
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: stable
-          cache: false
-
-      - name: Build
+      - name: Check the version and add checksums
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
-              -ldflags "-s -w -X main.version=$TAG" \
-              -o "dist/git-cache-handler-linux-$arch" ./cmd/git-cache-handler
-          done
-          got=$(./dist/git-cache-handler-linux-amd64 -version)
+          cd dist
+          chmod +x git-cache-handler-linux-amd64
+          got=$(./git-cache-handler-linux-amd64 -version)
           if [ "$got" != "$TAG" ]; then
             echo "::error::-version printed '$got', want '$TAG'"
             exit 1
           fi
-          (cd dist && sha256sum git-cache-handler-linux-* > SHA256SUMS && cat SHA256SUMS)
+          sha256sum git-cache-handler-linux-* gitproxy* > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Attest the files
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -92,6 +86,6 @@ jobs:
           if [[ "$TAG" == *-* ]]; then prerelease=true; fi
           gh release create "$TAG" --generate-notes --verify-tag \
             --prerelease="$prerelease" \
-            dist/git-cache-handler-linux-amd64 \
-            dist/git-cache-handler-linux-arm64 \
+            dist/git-cache-handler-linux-* \
+            dist/gitproxy* \
             dist/SHA256SUMS
