@@ -23,3 +23,27 @@ KillMode=mixed
 TimeoutStopSec=120
 Restart=on-failure
 RestartSec=1
+# The server needs the network, the syslog socket and its cache directory. The
+# rest of the system is read-only or hidden, from the git processes too.
+CapabilityBoundingSet=
+LockPersonality=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProtectSystem=strict
+# ProtectProc= and others leave /run out of ProtectSystem=strict.
+ReadOnlyPaths=/run
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
