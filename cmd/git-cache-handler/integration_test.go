@@ -1222,14 +1222,14 @@ func TestSkipWithoutWaitChecksCredentials(t *testing.T) {
 			t.Fatal(err)
 		}
 		log := openSyslog(f.sink.path)
-		var w bytes.Buffer
+		var replies []reply
 		op := &operation{cfg: defaultConfig(), repo: newRepo(f.cache, "/github.com/o/r.git/info/refs"),
-			log: log, w: &w, arrival: arrival, lock: lock}
+			log: log, respond: func(r reply) { replies = append(replies, r) }, arrival: arrival, lock: lock}
 		got, _ := op.run(nil)
 		log.Close()
 
 		if got != tc.want {
-			t.Errorf("%s: result %d, want %d\n%s", tc.name, got, tc.want, w.String())
+			t.Errorf("%s: result %d, want %d; replies %+v", tc.name, got, tc.want, replies)
 		}
 		f.expectLogged(tc.logged)
 		if n := f.count("probes"); n != 1 {

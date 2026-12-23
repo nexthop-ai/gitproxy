@@ -26,8 +26,15 @@ func tryLock(f *os.File) (bool, error) {
 // kernel hands a released lock to a blocked waiter, so a poller would lose
 // every race to requests blocked in flock(1) or here. If the wait is given up
 // and the lock arrives later, it is released at once.
+//
+// The goroutine waits on a duplicate of f's descriptor, which shares f's lock.
+// The caller may close f once the wait is given up, and the kernel may then
+// give its number to another file, whose lock the goroutine would release.
 func lockWithTimeout(f *os.File, wait time.Duration) (bool, error) {
-	fd := int(f.Fd())
+	fd, err := dupCloseOnExec(int(f.Fd()))
+	if err != nil {
+		return false, err
+	}
 	var mu sync.Mutex
 	abandoned := false
 	hooks := testLockHooks
@@ -41,6 +48,9 @@ func lockWithTimeout(f *os.File, wait time.Duration) (bool, error) {
 		if err == nil && !kept {
 			_ = syscall.Flock(fd, syscall.LOCK_UN)
 		}
+		// Before reporting: closing f releases a kept lock only once no
+		// duplicate is left.
+		_ = syscall.Close(fd)
 		done <- lockResult{err: err, kept: kept}
 		if hooks != nil {
 			hooks.reported()
@@ -67,6 +77,18 @@ func lockWithTimeout(f *os.File, wait time.Duration) (bool, error) {
 	default:
 		return false, nil
 	}
+}
+
+// dupCloseOnExec duplicates fd without leaking the duplicate to a program
+// started concurrently.
+func dupCloseOnExec(fd int) (int, error) {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	d, err := syscall.Dup(fd)
+	if err == nil {
+		syscall.CloseOnExec(d)
+	}
+	return d, err
 }
 
 // lockResult is what the waiting goroutine reports; kept means it holds the

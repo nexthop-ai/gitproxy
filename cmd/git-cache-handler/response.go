@@ -3,9 +3,14 @@
 
 package main
 
-import "io"
+import (
+	"io"
+	"net/http"
+	"strconv"
+)
 
-// CGI responses. fcgiwrap turns the Status header into the HTTP status line.
+// reply is a response of the handler's own, as opposed to one from
+// git-http-backend.
 //
 // What a client may infer from the handler's status:
 //   - 503 with Retry-After: transient, or an internal error; retry after 30 s.
@@ -13,40 +18,47 @@ import "io"
 //   - 401: send credentials.
 //   - 403: upstream refused the credentials.
 //   - 404: upstream has no such repository, or none these credentials can see.
-
-func writeUnauthorized(w io.Writer) {
-	io.WriteString(w, "Status: 401 Unauthorized\n"+
-		"Content-Type: text/html\n"+
-		"WWW-Authenticate: Basic realm=\"Git\", charset=\"UTF-8\"\n"+
-		"\n"+
-		"<html><body>401 Unauthorized</body></html>\n")
+type reply struct {
+	status int
+	header [][2]string
+	body   string
 }
 
-func writeForbidden(w io.Writer) {
-	io.WriteString(w, "Status: 403 Forbidden\n"+
-		"Content-Type: text/html\n"+
-		"\n"+
-		"<html><body>403 Forbidden</body></html>\n")
+// writeCGI writes the reply as a CGI response. fcgiwrap turns the Status
+// header into the HTTP status line.
+func (r reply) writeCGI(w io.Writer) {
+	s := "Status: " + strconv.Itoa(r.status) + " " + http.StatusText(r.status) + "\n"
+	for _, h := range r.header {
+		s += h[0] + ": " + h[1] + "\n"
+	}
+	io.WriteString(w, s+"\n"+r.body)
 }
 
-func writeNotFound(w io.Writer) {
-	io.WriteString(w, "Status: 404 Not Found\n"+
-		"Content-Type: text/html\n"+
-		"\n"+
-		"<html><body>404 Not Found</body></html>\n")
+func unauthorized() reply {
+	return reply{http.StatusUnauthorized, [][2]string{
+		{"Content-Type", "text/html"},
+		{"WWW-Authenticate", `Basic realm="Git", charset="UTF-8"`},
+	}, "<html><body>401 Unauthorized</body></html>\n"}
 }
 
-func writeInternalError(w io.Writer, reason string) {
-	io.WriteString(w, "Status: 500 Internal Server Error\n"+
-		"Content-Type: text/plain\n"+
-		"\n"+
-		"git cache broken: "+reason+"\n")
+func forbidden() reply {
+	return reply{http.StatusForbidden, [][2]string{{"Content-Type", "text/html"}},
+		"<html><body>403 Forbidden</body></html>\n"}
 }
 
-func writeUnavailable(w io.Writer, reason string) {
-	io.WriteString(w, "Status: 503 Service Unavailable\n"+
-		"Retry-After: 30\n"+
-		"Content-Type: text/plain\n"+
-		"\n"+
-		"git cache unavailable: "+reason+"\n")
+func notFound() reply {
+	return reply{http.StatusNotFound, [][2]string{{"Content-Type", "text/html"}},
+		"<html><body>404 Not Found</body></html>\n"}
+}
+
+func internalError(reason string) reply {
+	return reply{http.StatusInternalServerError, [][2]string{{"Content-Type", "text/plain"}},
+		"git cache broken: " + reason + "\n"}
+}
+
+func unavailable(reason string) reply {
+	return reply{http.StatusServiceUnavailable, [][2]string{
+		{"Retry-After", "30"},
+		{"Content-Type", "text/plain"},
+	}, "git cache unavailable: " + reason + "\n"}
 }

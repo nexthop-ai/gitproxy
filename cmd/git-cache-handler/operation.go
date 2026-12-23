@@ -21,7 +21,7 @@ type result int
 
 const (
 	resultServe       result = iota // serve the request from the mirror
-	resultDenied                    // a 401, 403 or 404 response has been written
+	resultDenied                    // a 401, 403 or 404 reply has been sent
 	resultUnavailable               // answer 503: worth retrying later
 	resultBroken                    // answer 500: the mirror needs an operator
 )
@@ -32,7 +32,7 @@ type operation struct {
 	cfg     config
 	repo    repo
 	log     *syslogWriter
-	w       io.Writer
+	respond func(reply)
 	auth    string // the caller's Authorization header
 	arrival int64  // epoch ns at which the request arrived, before it queued for the lock
 	lock    *os.File
@@ -208,7 +208,7 @@ func classify(rc int, timedOut bool, out, capped string) (verdict, string) {
 }
 
 // fail logs a failed upstream command and, if upstream turned the request
-// down, writes the 401, 403 or 404. For a 503 it returns the reason to give.
+// down, sends the 401, 403 or 404. For a 503 it returns the reason to give.
 func (o *operation) fail(secs int64, rc int, timedOut bool, out, capped string) (result, string) {
 	v, cause := classify(rc, timedOut, out, capped)
 	switch v {
@@ -223,16 +223,16 @@ func (o *operation) fail(secs int64, rc int, timedOut bool, out, capped string) 
 	switch {
 	case v == verdictNotFound:
 		if o.auth == "" {
-			writeUnauthorized(o.w)
+			o.respond(unauthorized())
 		} else {
-			writeNotFound(o.w)
+			o.respond(notFound())
 		}
 		o.log.Printf("Failed in %d seconds: repository not found upstream", secs)
 	case o.auth == "":
-		writeUnauthorized(o.w)
+		o.respond(unauthorized())
 		o.log.Printf("Failed in %d seconds, Requesting WWW-Authenticate", secs)
 	default:
-		writeForbidden(o.w)
+		o.respond(forbidden())
 		o.log.Printf("Failed in %d seconds", secs)
 	}
 	return resultDenied, ""

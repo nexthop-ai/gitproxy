@@ -135,9 +135,9 @@ func run(cfg config, stdout io.Writer) int {
 	setPackLimits()
 
 	log := openSyslog(cfg.syslogSocket)
-	pathInfo := os.Getenv("PATH_INFO")
-	if isInfoRefs(pathInfo) {
-		if !refresh(cfg, newRepo(cfg.cacheRoot, pathInfo), log, stdout) {
+	req := request{pathInfo: os.Getenv("PATH_INFO"), auth: os.Getenv("HTTP_AUTHORIZATION")}
+	if isInfoRefs(req.pathInfo) {
+		if !refresh(cfg, req, log, func(r reply) { r.writeCGI(stdout) }) {
 			log.Close()
 			return 1
 		}
@@ -165,25 +165,32 @@ func setPackLimits() {
 	os.Setenv("GIT_CONFIG_VALUE_1", "64m")
 }
 
+// request is what the handler itself reads from a request.
+type request struct {
+	pathInfo string // e.g. /github.com/org/repo.git/info/refs
+	auth     string // Authorization header, empty if none
+}
+
 // refresh brings the mirror up to date for an info/refs request. It reports
-// whether to go on and serve the request; if not, a response has been written.
-func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
+// whether to go on and serve the request; if not, it has sent a reply.
+func refresh(cfg config, req request, log *syslogWriter, respond func(reply)) (serve bool) {
+	r := newRepo(cfg.cacheRoot, req.pathInfo)
 	// A 503 with Retry-After tells clients the proxy is busy and they can
 	// back off, unlike an empty reply's ambiguous 502 or an auth failure's
 	// 401/403.
-	unavailable := func(reason string) {
-		writeUnavailable(w, reason)
+	retryLater := func(reason string) {
+		respond(unavailable(reason))
 		log.Printf("Responding 503 for '%s': %s", r.url, reason)
 	}
 	// Unlike a 503, not worth retrying until someone fixes the mirror.
 	broken := func(reason string) {
-		writeInternalError(w, reason)
+		respond(internalError(reason))
 		log.Printf("Responding 500 for '%s': %s", r.url, reason)
 	}
 	// Without a CGI response nginx answers 502, which hides the cause.
 	failed := func(err any) {
 		fmt.Fprintf(os.Stderr, "git-cache-handler: %v\n", err)
-		unavailable(fmt.Sprintf("cache operation failed (%v)", err))
+		retryLater(fmt.Sprintf("cache operation failed (%v)", err))
 	}
 	defer func() {
 		if p := recover(); p != nil {
@@ -213,8 +220,8 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 		cfg:     cfg,
 		repo:    r,
 		log:     log,
-		w:       w,
-		auth:    os.Getenv("HTTP_AUTHORIZATION"),
+		respond: respond,
+		auth:    req.auth,
 		arrival: arrival,
 	}
 
@@ -258,7 +265,7 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 		}
 		if !locked {
 			log.Printf("Failed to acquire lock for %s within %d seconds", r.lockFile, int(cfg.lockWait/time.Second))
-			unavailable("timed out waiting for another update of this repository")
+			retryLater("timed out waiting for another update of this repository")
 			return false
 		}
 	}
@@ -271,7 +278,7 @@ func refresh(cfg config, r repo, log *syslogWriter, w io.Writer) (serve bool) {
 	case resultServe:
 		return true
 	case resultUnavailable:
-		unavailable(reason)
+		retryLater(reason)
 	case resultBroken:
 		broken(reason)
 	}
